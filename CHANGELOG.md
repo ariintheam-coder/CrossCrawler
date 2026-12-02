@@ -324,6 +324,8 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Keep a saved reading position in the first chapter instead of jumping to the start of the text, prefer exact chapter paths over same-named files when following links, and report WebDAV copies that fail to read instead of success.
 - Plugin downloads restart from the beginning when a server ignores a resume request instead of failing, and downloaded-book events keep the plugin name.
 - Protected Content activation works with legacy-encrypted certificates and when Show Hidden Files is off.
+- XTC books whose container header and pages disagree on bit depth (1-bit vs 2-bit) now load using the pages' real format, and a damaged EPUB metadata cache is rebuilt instead of read out of bounds.
+- SD card startup errors explain what went wrong (card not responding or unreadable filesystem) and how to recover, instead of only "SD card error".
 
 ### Added
 
