@@ -25,6 +25,7 @@ struct portMUX_TYPE {};
   }
 #endif
 
+enum class StrId : uint16_t;
 class Activity;    // forward declaration
 class RenderLock;  // forward declaration
 
@@ -230,7 +231,7 @@ class ActivityManager {
   // Runs every activity's onExit (reader progress, reading stats, Home %) before a restart.
   void exitAllActivities();
   void goToBoot();
-  void goToFullScreenMessage(std::string message, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
+  void goToFullScreenMessage(StrId title, StrId message);
   void goToCrashReport();
   void goHome(HomeMenuItem initialMenuItem = HomeMenuItem::NONE,
               HalDisplay::RefreshMode initialRefreshMode = HalDisplay::FAST_REFRESH);

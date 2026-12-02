@@ -5,6 +5,7 @@
 #include <freertos/semphr.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -26,6 +27,14 @@ enum class UsbDriveState : uint8_t {
 
 class HalStorage {
  public:
+  enum class StartupError : uint8_t {
+    None,
+    CardNotDetected,
+    CardCommunicationFailure,
+    VolumeMountFailed,
+    Unknown,
+  };
+
   // A book cache file the reader cannot rebuild (progress, per-book settings
   // and stats); everything else in a book cache regenerates. Only these are
   // read or copied from /.crosspoint.
@@ -44,6 +53,8 @@ class HalStorage {
   HalStorage();
   ~HalStorage();
   bool begin();
+  // Why the last begin() failed, for the startup error screen.
+  StartupError startupError() const;
   bool ready() const;
   // Flush and stop the SD backend before deep sleep. Call only after all file
   // users have stopped; deep-sleep wake mounts the card again through begin().
