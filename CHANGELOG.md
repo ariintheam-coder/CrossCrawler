@@ -235,6 +235,7 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Fewer SD card writes: EPUB illustrations cache in batches instead of one write per scanline, and long books keep chapter caches in folders of 32 chapters for quicker lookups (old chapter caches rebuild once).
 - Plugins can send up to four queued reading sessions within the existing sleep delivery time instead of one per plugin.
 - Focus Reading bolds about half of each word (one letter for short words, at most nine).
+- Smaller firmware: built-in UI font glyph records are packed and identical font tables and icons are stored once.
 
 ### Fixed
 - Password fields: while typing, the last character stays readable as a whole character, so an accented or non-Latin character no longer shows as a masked symbol plus a stray byte.
