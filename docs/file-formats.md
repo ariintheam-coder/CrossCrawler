@@ -1634,6 +1634,20 @@ internal-memory guards still apply. Rebuilding an invalid CSS cache also
 invalidates section caches through the existing EPUB-load path, so books that
 previously cached zero rules can restore hidden content and layout rules.
 
+### CSS rules cache revision 28
+
+The rule payload and offsets are unchanged from revision 27. Header flag bit 0
+still marks partial CSS. Bit 1 additionally marks a parse stopped at the fixed
+rule cap (always also partial), not a memory or I/O failure. Older revisions
+rebuild once. A rule-capped cache is reused on book reopen only with a matching
+`css_terminal.source` sidecar: six little-endian u32 fields, magic `0x43535401`,
+CSS cache version, source size low/high words, FAT modification time, and the
+current CSS source-size limit. A missing, truncated, unreadable or stale marker
+forces a retry, and a zero timestamp is never trusted. Replacing the EPUB with
+the same size and timestamp needs the book cache cleared. The marker is removed
+before the cache is replaced and written only after a successful save with an
+unchanged source stat.
+
 ## S3 scalable reader fonts
 
 Static TTF support uses font-content and backend identities to invalidate

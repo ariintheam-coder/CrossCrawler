@@ -61,3 +61,8 @@ if(PSRAM_REFERENCE_ROOT)
   add_layout_test(TextLayoutReferenceTest ${PSRAM_REFERENCE_ROOT})
   target_compile_definitions(TextLayoutReferenceTest PRIVATE PSRAM_REFERENCE=1)
 endif()
+
+add_executable(CssCacheSourceTest CssCacheSourceTest.cpp)
+target_include_directories(CssCacheSourceTest PRIVATE stubs ${REPO_ROOT}/lib/Epub/Epub/css)
+target_link_libraries(CssCacheSourceTest PRIVATE crosspoint_test_common GTest::gtest_main)
+gtest_discover_tests(CssCacheSourceTest)

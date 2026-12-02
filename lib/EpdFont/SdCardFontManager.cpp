@@ -123,6 +123,9 @@ void SdCardFontManager::loadContentSizes(const SdCardFontFamilyInfo& family, Gfx
   constexpr size_t SIZE_BUDGET = 12U * 1024U;
   constexpr size_t FREE_RESERVE = 96U * 1024U;
   constexpr size_t BLOCK_RESERVE = 48U * 1024U;
+  // Covers allocator headers/alignment and both renderer map registrations;
+  // the font preflight accounts for its object, tables and glyph scratch.
+  constexpr size_t REGISTRATION_BYTES = 512;
   for (const uint8_t target : contentSizeTargetsForBody(loadedPointSize_)) {
     const auto* file = family.findClosestFile(target);
     // Match the renderer's growth tie-break. Body selection still prefers the
@@ -144,14 +147,20 @@ void SdCardFontManager::loadContentSizes(const SdCardFontFamilyInfo& family, Gfx
     // The size set is part of the book's cache identity, so gate on the pool these
     // >1 KB tables land in. A dip in internal heap at book open must not change
     // the set and rebuild every section.
-    const bool fits = psramHeapAvailable() ? MemoryBudget::canAllocatePsram(SIZE_BUDGET)
-                                           : ESP.getFreeHeap() >= FREE_RESERVE + SIZE_BUDGET &&
-                                                 ESP.getMaxAllocHeap() >= BLOCK_RESERVE + SIZE_BUDGET;
-    if (!fits) {
-      LOG_INF("SDMGR", "Skipping optional size %u: preserving heap reserve (cache id changes)", file->pointSize);
-      continue;
-    }
-    loadFilePath(file->path.c_str(), family.name.c_str(), file->pointSize, renderer, SIZE_BUDGET);
+    const auto hasHeadroom = [&](const size_t bytes) {
+      const bool fits = psramHeapAvailable() ? MemoryBudget::canAllocatePsram(bytes)
+                                             : ESP.getFreeHeap() >= FREE_RESERVE + bytes &&
+                                                   ESP.getMaxAllocHeap() >= BLOCK_RESERVE + bytes;
+      if (!fits)
+        LOG_INF("SDMGR", "Skipping optional size %u: preserving heap reserve (cache id changes)", file->pointSize);
+      return fits;
+    };
+    // Avoid scanning a file when even the empty font object cannot fit.
+    if (!hasHeadroom(sizeof(SdCardFont) + REGISTRATION_BYTES)) continue;
+    const size_t residentBytes = SdCardFont::contentResidentBytes(file->path.c_str(), SIZE_BUDGET - REGISTRATION_BYTES);
+    if (!residentBytes) continue;
+    if (!hasHeadroom(residentBytes + REGISTRATION_BYTES)) continue;
+    loadFilePath(file->path.c_str(), family.name.c_str(), file->pointSize, renderer, residentBytes);
   }
   if (loaded_.size() < 2) return;
 

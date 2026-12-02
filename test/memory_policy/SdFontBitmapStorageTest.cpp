@@ -102,7 +102,13 @@ TEST_F(SdFontBitmapStorageTest, ProductionLoadGrowRetainReleaseAndReload) {
   ASSERT_EQ(font.prewarm("ABC", 1), 0);
   data = font.getEpdFont()->data;
   EXPECT_EQ(byteBufferPool(data->bitmap), MemoryPool::Psram);
-  for (int i = 0; i < 32; i++) EXPECT_EQ(data->bitmap[i], i);
+  // Incremental growth appends missing glyphs, so check each glyph's own pixels.
+  for (uint32_t cp : {uint32_t('A'), uint32_t('B'), uint32_t('C'), 0xFFFDu}) {
+    const auto* glyph = font.getEpdFont()->findGlyph(cp);
+    ASSERT_NE(glyph, nullptr);
+    const int start = cp == 0xFFFD ? 24 : (cp - 'A') * 8;
+    for (int i = 0; i < 8; ++i) EXPECT_EQ(data->bitmap[glyph->dataOffset + i], start + i);
+  }
   font.releaseForLowMemory();
   EXPECT_TRUE(fakeheap::live.empty());
   EXPECT_EQ(font.getEpdFont()->data->bitmap, nullptr);
