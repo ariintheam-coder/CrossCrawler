@@ -230,6 +230,9 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Anti-aliased EPUB text pages draw their gray layers in one pass instead of two, and book-font glyphs load from the SD card in fewer, larger reads.
 - Dictionary lookups of pointed Hebrew or vowelled Arabic words retry without the vowel marks when the exact spelling is missing.
 - A failed SD card firmware update shows its failure code under the message.
+- Calibre uploads refresh the progress display every four seconds instead of on every received chunk, saving e-ink refreshes during a transfer.
+- Fewer SD card writes: EPUB illustrations cache in batches instead of one write per scanline, and long books keep chapter caches in folders of 32 chapters for quicker lookups (old chapter caches rebuild once).
+- Plugins can send up to four queued reading sessions within the existing sleep delivery time instead of one per plugin.
 
 ### Fixed
 - Password fields: while typing, the last character stays readable as a whole character, so an accented or non-Latin character no longer shows as a masked symbol plus a stray byte.
@@ -319,6 +322,8 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Library indexing reuses open folder handles instead of reopening each folder, the reader idle timer no longer counts time spent blocked in a long action, the sleep screen appears before plugin events are delivered, and plugin event writes on reader exit use far less memory.
 - Prevent possible crashes when Wi-Fi addresses change (DNS cache cleared safely), when syncing from a book while a chapter is still indexing, and when opening header screens on network tasks.
 - Keep a saved reading position in the first chapter instead of jumping to the start of the text, prefer exact chapter paths over same-named files when following links, and report WebDAV copies that fail to read instead of success.
+- Plugin downloads restart from the beginning when a server ignores a resume request instead of failing, and downloaded-book events keep the plugin name.
+- Protected Content activation works with legacy-encrypted certificates and when Show Hidden Files is off.
 
 ### Added
 
