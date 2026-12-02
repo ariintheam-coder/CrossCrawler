@@ -94,6 +94,7 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - SD theme packs can add their own pages: `pages/<name>.json` holds a title and a list or grid of the same entries a Home menu takes (built-in screens, folders, books, other pages), opened from a `page:<name>` entry on Home or another page. Back always returns; a missing or broken page file shows a toast and stays put.
 - SD theme pack guide (docs/themes.md) with two sample packs, Bold and Shelf, in docs/themes/.
 - Themes page in the File Transfer web portal: upload a theme pack folder, pick a pack, and see every problem its last load found.
+- EPUB preformatted verse keeps its line breaks and indentation, and inline redactions render as black bars.
 ### Changed
 - The Touch Reader Controls toggle is gone from device and web settings; Disable Touchscreen remains the full reader touch lock. A saved Off value no longer blocks touch gestures.
 - Reading stats dashboard: shorter labels in the community translations (German, Spanish, Polish and 24 more) so they fit their cards like the English ones.
@@ -233,6 +234,7 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Calibre uploads refresh the progress display every four seconds instead of on every received chunk, saving e-ink refreshes during a transfer.
 - Fewer SD card writes: EPUB illustrations cache in batches instead of one write per scanline, and long books keep chapter caches in folders of 32 chapters for quicker lookups (old chapter caches rebuild once).
 - Plugins can send up to four queued reading sessions within the existing sleep delivery time instead of one per plugin.
+- Focus Reading bolds about half of each word (one letter for short words, at most nine).
 
 ### Fixed
 - Password fields: while typing, the last character stays readable as a whole character, so an accented or non-Latin character no longer shows as a masked symbol plus a stray byte.
@@ -326,6 +328,8 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Protected Content activation works with legacy-encrypted certificates and when Show Hidden Files is off.
 - XTC books whose container header and pages disagree on bit depth (1-bit vs 2-bit) now load using the pages' real format, and a damaged EPUB metadata cache is rebuilt instead of read out of bounds.
 - SD card startup errors explain what went wrong (card not responding or unreadable filesystem) and how to recover, instead of only "SD card error".
+- Clipping highlights stay on the exact passage after font or layout changes, and synced highlights keep their position across devices.
+- EPUB layout: grouped and centered headings keep their spacing, drop caps work in nested spans and mixed-case classes and stay sharp at large sizes, image dividers show, small body font declarations keep the reader size, blockquotes indent, words stay joined across page markers, contents jumps keep reading, and wide or numeric tables stay a grid without dropping overflow text.
 
 ### Added
 
