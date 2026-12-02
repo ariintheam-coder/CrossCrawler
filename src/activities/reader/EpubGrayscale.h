@@ -9,6 +9,10 @@ class Page;
 namespace EpubGrayscale {
 constexpr int GRAYSCALE_STRIP_ROWS = 80;
 
+// True when page.render() draws the same into both gray planes apart from glyph
+// coverage, so GfxRenderer::beginGrayPairTarget() can fill both in one pass.
+bool pairTextPlanes(const GfxRenderer& renderer, const Page& page, bool needsTextGrayscale);
+
 // Preserves the live BW buffer and existing controller synchronization. False
 // leaves the caller responsible for its existing BW-snapshot fallback.
 // grayscaleShown, when given, reports whether the gray planes reached the panel

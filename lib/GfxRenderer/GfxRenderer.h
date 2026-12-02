@@ -113,6 +113,23 @@ class GfxRenderer {
   // operate on a caller-owned scratch holding one horizontal band of physical
   // rows [_stripY0, _stripY0 + _stripRows) instead of the shared framebuffer.
   mutable uint8_t* _stripBuf = nullptr;
+  // Gray pair target (beginGrayPairTarget): MSB plane filled alongside the LSB
+  // plane in _stripBuf, so text AA needs one page traversal instead of two.
+  mutable uint8_t* grayPairMsb_ = nullptr;
+  // Runs a plane-agnostic draw once per pair plane, as two passes would.
+  template <typename Fn>
+  bool splitGrayPair(Fn&& draw) const {
+    if (!grayPairMsb_) return false;
+    uint8_t* const lsb = _stripBuf;
+    uint8_t* const msb = grayPairMsb_;
+    grayPairMsb_ = nullptr;
+    _stripBuf = msb;
+    draw();
+    _stripBuf = lsb;
+    draw();
+    grayPairMsb_ = msb;
+    return true;
+  }
   mutable int _stripY0 = 0;
   mutable int _stripRows = 0;
   mutable bool _stripActive = false;
@@ -301,6 +318,12 @@ class GfxRenderer {
   }
 
   void beginStripTarget(uint8_t* scratch, int stripY0, int stripRows) const;
+  // Whole-panel LSB + MSB planes in one pass, for overlay-mask text only: images
+  // and absolute gray planes draw per plane and must use beginStripTarget twice.
+  // Call with GRAYSCALE_LSB set; endStripTarget() ends it.
+  void beginGrayPairTarget(uint8_t* lsb, uint8_t* msb) const;
+  bool isGrayPairTargetActive() const { return grayPairMsb_ != nullptr; }
+  void drawGrayPairFontPixel(int x, int y, uint8_t raw) const;
   void endStripTarget() const;
   bool glyphIntersectsStrip(int x0, int y0, int x1, int y1) const;
   bool isStripTargetActive() const { return _stripActive; }

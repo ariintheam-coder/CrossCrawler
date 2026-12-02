@@ -101,6 +101,10 @@ int scaled75SourceEnd(const int dst, const int srcLimit) {
 
 void draw2BitFontPixel(const GfxRenderer& renderer, const GfxRenderer::RenderMode renderMode, const int x, const int y,
                        const uint8_t raw, const bool pixelState) {
+  if (renderer.isGrayPairTargetActive()) {
+    renderer.drawGrayPairFontPixel(x, y, raw);
+    return;
+  }
   const uint8_t bmpVal = 3 - raw;
   if (renderMode == GfxRenderer::BW && bmpVal < 3) {
     renderer.drawPixel(x, y, pixelState);
@@ -982,7 +986,27 @@ void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const 
   const glyphBitmap::Plane plane = mode == BW              ? glyphBitmap::Plane::BW
                                    : mode == GRAYSCALE_MSB ? glyphBitmap::Plane::GrayMSB
                                                            : glyphBitmap::Plane::GrayLSB;
+  if (grayPairMsb_) {
+    glyphBitmap::drawGrayPair(bitmap, width, height, twoBit, state, target, grayPairMsb_, clip);
+    return;
+  }
   glyphBitmap::draw(bitmap, width, height, twoBit, plane, state, target, clip);
+}
+
+// Same bits as draw2BitFontPixel's LSB and MSB passes: dark gray (2) sets
+// both planes, light gray (1) only MSB.
+void GfxRenderer::drawGrayPairFontPixel(const int x, const int y, const uint8_t raw) const {
+  if (raw == 2) {
+    drawPixel(x, y, false);
+  } else if (raw == 1) {
+    uint8_t* const lsb = _stripBuf;
+    uint8_t* const msb = grayPairMsb_;
+    _stripBuf = msb;
+    grayPairMsb_ = nullptr;
+    drawPixel(x, y, false);
+    grayPairMsb_ = msb;
+    _stripBuf = lsb;
+  }
 }
 
 // IMPORTANT: This function is in critical rendering path and is called for every pixel. Please keep it as simple and
@@ -1043,6 +1067,13 @@ void GfxRenderer::drawPixel(const int x, const int y, const bool state) const {
   // Calculate byte position and bit position
   const uint32_t byteIndex = rowY * panelWidthBytes + (phyX / 8);
   const uint8_t bitPosition = 7 - (phyX % 8);  // MSB first
+  if (grayPairMsb_) {
+    if (state) {
+      grayPairMsb_[byteIndex] &= ~(1 << bitPosition);
+    } else {
+      grayPairMsb_[byteIndex] |= 1 << bitPosition;
+    }
+  }
 
   if (state) {
     target[byteIndex] &= ~(1 << bitPosition);  // Clear bit
@@ -1618,6 +1649,7 @@ void GfxRenderer::fillRectDither(const int x, const int y, const int width, cons
 template <Color C>
 void GfxRenderer::fillRectImpl(const int x, const int y, const int width, const int height) const {
   if constexpr (C == Color::Clear) return;
+  if (splitGrayPair([&] { fillRectImpl<C>(x, y, width, height); })) return;
   if (width <= 0 || height <= 0) return;
   if (fontCacheManager_ && fontCacheManager_->isScanning()) return;
 
@@ -2429,6 +2461,7 @@ void GfxRenderer::clearScreen(const uint8_t color) const {
   if (_stripActive) {
     // Clear only the active band's scratch, not the shared framebuffer.
     memset(_stripBuf, color, static_cast<size_t>(panelWidthBytes) * _stripRows);
+    if (grayPairMsb_) memset(grayPairMsb_, color, static_cast<size_t>(panelWidthBytes) * _stripRows);
     return;
   }
   // Our own target, not the panel's: an offscreen renderer (makeOffscreen)
@@ -2447,7 +2480,14 @@ void GfxRenderer::beginStripTarget(uint8_t* scratch, int stripY0, int stripRows)
   _stripActive = true;
 }
 
+void GfxRenderer::beginGrayPairTarget(uint8_t* lsb, uint8_t* msb) const {
+  assert(renderMode == GRAYSCALE_LSB && !absoluteGrayPlanes && msb && lsb != msb);
+  beginStripTarget(lsb, 0, panelHeight);
+  grayPairMsb_ = msb;
+}
+
 void GfxRenderer::endStripTarget() const {
+  grayPairMsb_ = nullptr;
   _stripActive = false;
   _stripBuf = nullptr;
   _stripY0 = 0;
@@ -2477,6 +2517,7 @@ void GfxRenderer::invertScreen() const {
 
 void GfxRenderer::invertRect(const int x, const int y, const int width, const int height) const {
   if (frameBuffer == nullptr || width <= 0 || height <= 0) return;
+  if (splitGrayPair([&] { invertRect(x, y, width, height); })) return;
 
   const int lx0 = std::max(0, x);
   const int ly0 = std::max(0, y);

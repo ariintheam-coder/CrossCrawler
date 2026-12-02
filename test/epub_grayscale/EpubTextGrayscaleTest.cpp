@@ -198,6 +198,34 @@ TEST(EpubTextGrayscaleTest, RealTextRasterMatchesFullAndStripTargets) {
             EXPECT_EQ(display.bw, bw);
             EXPECT_EQ(renderer.getWriteTarget(), display.bw.data());
           }
+          // One paired pass must give the same bits as an LSB pass plus an MSB
+          // pass, or the gray waveform would drive different pixels.
+          auto drawWithFills = [&] {
+            draw();
+            renderer.fillRect(30, 40, 90, 17, true);
+            renderer.fillRectDither(140, 60, 55, 33, Color::DarkGray);
+            renderer.invertRect(20, 100, 120, 45);
+          };
+          std::array<std::vector<uint8_t>, 2> planes{std::vector<uint8_t>(display.bw.size()),
+                                                     std::vector<uint8_t>(display.bw.size())};
+          for (int plane = 0; plane < 2; ++plane) {
+            renderer.setRenderMode(plane ? GfxRenderer::GRAYSCALE_MSB : GfxRenderer::GRAYSCALE_LSB);
+            renderer.beginStripTarget(planes[plane].data(), 0, display.height);
+            renderer.clearScreen(0);
+            drawWithFills();
+            renderer.endStripTarget();
+          }
+          std::vector<uint8_t> pairLsb(display.bw.size(), 0xA5), pairMsb(display.bw.size(), 0x5A);
+          renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+          renderer.beginGrayPairTarget(pairLsb.data(), pairMsb.data());
+          renderer.clearScreen(0);
+          drawWithFills();
+          renderer.endStripTarget();
+          EXPECT_FALSE(renderer.isGrayPairTargetActive());
+          EXPECT_EQ(pairLsb, planes[0]) << "feature=" << feature;
+          EXPECT_EQ(pairMsb, planes[1]) << "feature=" << feature;
+          EXPECT_NE(planes[0], planes[1]) << "feature=" << feature;
+          EXPECT_EQ(display.bw, bw);
           renderer.setRenderMode(GfxRenderer::BW);
         }
         renderer.setFontCacheManager(nullptr);

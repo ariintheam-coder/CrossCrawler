@@ -286,6 +286,23 @@ TEST_F(EpubGrayscaleTest, PlanePathsProduceIdenticalBytesAndRestoreBw) {
     }
 }
 
+TEST_F(EpubGrayscaleTest, TextOnlyPageFillsBothPsramPlanesInOnePass) {
+  fakeheap::reset(true);
+  GfxRenderer r;
+  Page page;
+  std::fill(r.lsb.begin(), r.lsb.end(), 0xFF);
+  std::fill(r.msb.begin(), r.msb.end(), 0xFF);
+  std::vector<uint8_t> scratch(r.stride * 80);
+  ASSERT_TRUE(
+      EpubGrayscale::runTiledGrayscalePass(r, page, 1, 0, 0, true, true, false, scratch.data(), scratch.size(), true));
+  EXPECT_EQ(page.allVisits, 1);
+  EXPECT_EQ(r.events, (std::vector<std::string>{"pair", "wait", "lsb", "msb", "gray", "cleanup"}));
+  EXPECT_TRUE(std::all_of(r.lsb.begin(), r.lsb.end(), [](uint8_t b) { return b == 0; }));
+  EXPECT_TRUE(std::all_of(r.msb.begin(), r.msb.end(), [](uint8_t b) { return b == 0; }));
+  EXPECT_EQ(r.mode, GfxRenderer::BW);
+  EXPECT_FALSE(r.active);
+}
+
 TEST_F(EpubGrayscaleTest, MissingScratchAndUnsupportedPathsPreserveFallbackContract) {
   for (int reason = 0; reason < 5; ++reason) {
     GfxRenderer r;

@@ -11,6 +11,11 @@
 
 namespace EpubGrayscale {
 
+bool pairTextPlanes(const GfxRenderer& renderer, const Page& page, const bool needsTextGrayscale) {
+  // Image and absolute-gray draws differ per plane; glyphs, fills and pixels don't.
+  return needsTextGrayscale && !page.hasImages() && !renderer.grayPlanesAreAbsolute();
+}
+
 bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fontId, const int marginLeft,
                            const int marginTop, const bool foregroundBlack, const bool needsTextGrayscale,
                            const bool needsImageGrayscale, uint8_t* scratch, const size_t scratchSize,
@@ -81,11 +86,21 @@ bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fo
               static_cast<unsigned>(planeBytes), msbPlaneBuf ? 2U : 1U, heap.freeHeap, heap.maxAllocHeap);
 #endif
     }
-    renderPlaneToBuffer(GfxRenderer::GRAYSCALE_LSB, lsbPlaneBuf.get());
-    if (cancelled("plane-lsb")) return abortGrayscale();
-    if (msbPlaneBuf) {
-      renderPlaneToBuffer(GfxRenderer::GRAYSCALE_MSB, msbPlaneBuf.get());
-      if (cancelled("plane-msb")) return abortGrayscale();
+    if (msbPlaneBuf && pairTextPlanes(renderer, page, needsTextGrayscale)) {
+      // Text-only page: one traversal fills both planes with the same bits.
+      renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+      renderer.beginGrayPairTarget(lsbPlaneBuf.get(), msbPlaneBuf.get());
+      renderer.clearScreen(0x00);
+      page.render(renderer, fontId, marginLeft, marginTop, foregroundBlack);
+      renderer.endStripTarget();
+      if (cancelled("plane-pair")) return abortGrayscale();
+    } else {
+      renderPlaneToBuffer(GfxRenderer::GRAYSCALE_LSB, lsbPlaneBuf.get());
+      if (cancelled("plane-lsb")) return abortGrayscale();
+      if (msbPlaneBuf) {
+        renderPlaneToBuffer(GfxRenderer::GRAYSCALE_MSB, msbPlaneBuf.get());
+        if (cancelled("plane-msb")) return abortGrayscale();
+      }
     }
 
     renderer.waitRefreshComplete();

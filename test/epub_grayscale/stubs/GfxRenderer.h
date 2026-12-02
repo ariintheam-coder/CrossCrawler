@@ -20,6 +20,7 @@ class GfxRenderer {
   bool supported = true, inverted = false, active = false;
   int origin = 0, rows = 0, placeholders = 0;
   uint8_t* target = nullptr;
+  uint8_t* pairMsb = nullptr;
   std::vector<uint8_t> bw, lsb, msb;
   std::vector<std::string> events;
   FontCacheManager fonts;
@@ -46,13 +47,23 @@ class GfxRenderer {
     origin = y;
     rows = count;
   }
+  void beginGrayPairTarget(uint8_t* low, uint8_t* high) {
+    assert(mode == GRAYSCALE_LSB && high && low != high);
+    beginStripTarget(low, 0, height);
+    pairMsb = high;
+    events.push_back("pair");
+  }
   void endStripTarget() {
     assert(active);
+    pairMsb = nullptr;
     active = false;
     target = nullptr;
     origin = rows = 0;
   }
-  void clearScreen(uint8_t c) { memset(getWriteTarget(), c, size_t(stride) * getWriteRows()); }
+  void clearScreen(uint8_t c) {
+    memset(getWriteTarget(), c, size_t(stride) * getWriteRows());
+    if (pairMsb) memset(pairMsb, c, size_t(stride) * getWriteRows());
+  }
   void waitRefreshComplete() { events.push_back("wait"); }
   void writeGrayscalePlaneStrip(bool low, const uint8_t* p, int y, int count) {
     assert(!active);

@@ -8949,11 +8949,20 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
       renderer.endStripTarget();
     };
     bool cancelled = grayscalePassCancelled("deferred-start");
-    if (!cancelled && !keptPlanesDrawn) {
+    const bool pairPlanes = EpubGrayscale::pairTextPlanes(renderer, *page, needsTextGrayscale);
+    if (!cancelled && !keptPlanesDrawn && pairPlanes) {
+      renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+      renderer.beginGrayPairTarget(deferredLsbPlane.get(), deferredMsbPlane.get());
+      renderer.clearScreen(0x00);
+      page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop, foregroundBlack);
+      renderer.endStripTarget();
+      cancelled = grayscalePassCancelled("deferred-pair");
+    }
+    if (!cancelled && !keptPlanesDrawn && !pairPlanes) {
       renderDeferredPlane(GfxRenderer::GRAYSCALE_LSB, deferredLsbPlane.get());
       cancelled = grayscalePassCancelled("deferred-lsb");
     }
-    if (!cancelled && !keptPlanesDrawn) {
+    if (!cancelled && !keptPlanesDrawn && !pairPlanes) {
       renderDeferredPlane(GfxRenderer::GRAYSCALE_MSB, deferredMsbPlane.get());
       cancelled = grayscalePassCancelled("deferred-msb");
     }
