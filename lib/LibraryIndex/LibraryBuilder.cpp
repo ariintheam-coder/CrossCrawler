@@ -799,20 +799,21 @@ struct DedupFrame {
   ~DedupFrame() { state.activeDedupCount = base; }
 };
 
-void walk(WalkState& st, const std::string& path, const int depth) {
-  if (st.failed || depth > LIBRARY_MAX_DEPTH) return;
+bool openScanDirectory(HalFile& dir, const std::string& path) {
+  dir = Storage.open(path.c_str());
+  if (dir && dir.isDirectory()) {
+    dir.rewindDirectory();
+    return true;
+  }
+  LOG_ERR("LIBIDX", "cannot open library directory %s", path.c_str());
+  dir.close();
+  return false;
+}
 
+// The caller owns and closes dir.
+void walk(WalkState& st, HalFile& dir, const std::string& path, const int depth) {
   const uint16_t dedupBase = st.activeDedupCount;
   const DedupFrame dedupFrame{st, dedupBase};
-
-  HalFile dir = Storage.open(path.c_str());
-  if (!dir || !dir.isDirectory()) {
-    LOG_ERR("LIBIDX", "cannot open library directory %s", path.c_str());
-    if (dir) dir.close();
-    st.failed = true;
-    return;
-  }
-  dir.rewindDirectory();
 
   // Identities already staged from THIS directory. A damaged FAT can enumerate
   // the same entry twice; the second one would be a phantom book the user cannot
@@ -848,26 +849,34 @@ void walk(WalkState& st, const std::string& path, const int depth) {
     const uint32_t size = isDir ? 0 : static_cast<uint32_t>(entry.fileSize());
     const uint32_t creationTime = isDir ? 0 : entry.creationTime();
     const uint32_t modificationTime = isDir ? 0 : entry.modificationTime();
-    entry.close();
-
-    if (st.nameBuf[0] == '\0' || isHiddenOrSidecar(st.nameBuf) || (isDir && isSystemDirectory(st.nameBuf))) continue;
+    if (st.nameBuf[0] == '\0' || isHiddenOrSidecar(st.nameBuf) || (isDir && isSystemDirectory(st.nameBuf))) {
+      entry.close();
+      continue;
+    }
     const std::string name(st.nameBuf);
 
     if (isDir) {
-      const size_t resumePosition = dir.position();
-      dir.close();
-      walk(st, joinLibraryPath(path, name), depth + 1);
-      if (st.failed) return;
-
-      dir = Storage.open(path.c_str());
-      if (!dir || !dir.isDirectory() || !dir.seekSet(resumePosition)) {
-        if (dir) dir.close();
-        LOG_ERR("LIBIDX", "cannot resume directory %s at %u", path.c_str(), static_cast<unsigned>(resumePosition));
-        st.failed = true;
-        return;
+      if (depth >= LIBRARY_MAX_DEPTH) {
+        entry.close();
+        continue;
       }
+      const auto childPath = joinLibraryPath(path, name);
+      // Scan the enumerated child and keep the parent's cursor, instead of
+      // closing the parent and seeking back to it after every subfolder. FAT
+      // names SdFat trims on path lookup are scanned as the saved path opens.
+      if (name.front() == ' ' || name.back() == ' ' || name.back() == '.') {
+        entry.close();
+        if (!openScanDirectory(entry, childPath)) {
+          st.failed = true;
+          break;
+        }
+      }
+      walk(st, entry, childPath, depth + 1);
+      entry.close();
+      if (st.failed) break;
       continue;
     }
+    entry.close();
     if (!isBookName(name)) continue;
 
     // A zero-length book is a dangling directory entry: the name enumerates but
@@ -943,7 +952,16 @@ void walk(WalkState& st, const std::string& path, const int depth) {
     LOG_ERR("LIBIDX", "directory listing failed before EOF: %s", path.c_str());
     st.failed = true;
   }
-  dir.close();
+}
+
+void walkRoot(WalkState& st, const std::string& rootPath) {
+  HalFile root;
+  if (!openScanDirectory(root, rootPath)) {
+    st.failed = true;
+    return;
+  }
+  walk(st, root, rootPath, 0);
+  root.close();
 }
 
 // Shared by the offset and write passes so the name-blob layout has one source of
@@ -1667,7 +1685,7 @@ static bool rebuildLibraryIndex(const char* rootPath, BuildStats& stats, const b
     WalkState check;
     initWalkState(check);
     check.verifyOnly = true;
-    walk(check, rootPath, 0);
+    walkRoot(check, rootPath);
     gCounters.walkMs = millis() - verifyStartMs;
     if (!check.failed && check.books == priorCount && check.unreadableSkipped == 0 &&
         ((previous.header().flags & CLIX_FLAG_DEDUP_DEGRADED) != 0) == check.dedupDegraded) {
@@ -1715,7 +1733,7 @@ static bool rebuildLibraryIndex(const char* rootPath, BuildStats& stats, const b
 
   LOG_DBG("LIBIDX", "phase prepare/prior: %ums", static_cast<unsigned>(millis() - startMs));
   [[maybe_unused]] const uint32_t walkStartMs = millis();
-  walk(st, rootPath, 0);
+  walkRoot(st, rootPath);
   const bool stageFlushed = records.finishWrite();
   const bool foldersClosed = folders.finishWrite();
   gCounters.walkMs = millis() - walkStartMs;

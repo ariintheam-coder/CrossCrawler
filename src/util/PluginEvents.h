@@ -66,8 +66,10 @@ void refreshSubscriptions();
 
 // Main-loop, throttled online delivery; caller holds RenderLock.
 void pollOnline();
-// Before the sleep image is drawn; bounded saved-network join.
-void prepareSleep(const char* book, int percent, bool allowNetwork);
+// Queues SleepEnter with the reader context; call before the reader exits.
+void queueSleep(const char* book, int percent);
+// Bounded saved-network join, then delivery; caller holds RenderLock.
+void deliverSleepEvents();
 
 // True when at least one plugin subscribes to `e` (a few string compares).
 bool anySubscriber(Event e);

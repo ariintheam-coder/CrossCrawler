@@ -2062,17 +2062,33 @@ void enterDeepSleep(bool fromTimeout, bool powerOff) {
     deepSleepInProgress = true;
     activityManager.preparePluginSleep();  // also the readers' progress save: runs with plugins off
     // Plugins off: skip the render lock wait, battery read and book path copy that only feed the SleepEnter event.
+    bool deliverPluginsAfterScreen = false;
     if (SETTINGS.pluginsEnabled) {
       RenderLock lock;
       const std::string book = activityManager.getCurrentBookPath();
-      pluginevents::prepareSleep(book.c_str(), activityManager.getScreenshotInfo().progressPercent,
-                                 powerManager.getBatteryPercentage() >= 20);
+      pluginevents::queueSleep(book.c_str(), activityManager.getScreenshotInfo().progressPercent);
+      if (powerManager.getBatteryPercentage() >= 20) {
+        // Up to 20 s of Wi-Fi join + delivery. Built-in sleep screens need no
+        // downloaded artwork, and a book page or Home has no network session to
+        // end at exit, so those deliver behind the sleep screen instead.
+        const auto mode = SETTINGS.sleepScreen;
+        const bool builtInScreen = isQuickResumeSleep || mode == CrossPointSettings::READING_STATS_SLEEP ||
+                                   mode == CrossPointSettings::DARK || mode == CrossPointSettings::LIGHT ||
+                                   mode == CrossPointSettings::BLANK;
+        deliverPluginsAfterScreen =
+            builtInScreen && (activityManager.isReaderActivity() || activityManager.isHomeActivity());
+        if (!deliverPluginsAfterScreen) pluginevents::deliverSleepEvents();
+      }
     }
     trustedtime::note();
     const uint32_t sleepDrawStartMs = millis();
     setSleepStep("sleep draw");
     activityManager.goToSleep(fromTimeout);
     wifi_background_join::wait();  // the OPDS list's onExit() may have queued the radio off
+    if (deliverPluginsAfterScreen) {
+      RenderLock lock;
+      pluginevents::deliverSleepEvents();
+    }
     setSleepStep("sleep writes");
     ReaderExitSave::flush();  // the reader's exit writes, now behind the sleep screen
     RecentBookProgress::flushSyncMarks();
@@ -3846,6 +3862,8 @@ static void loopPass() {
   mappedInputManager.clearDeferredHomeGesture();
 #endif
   const unsigned long activityDuration = millis() - activityStartTime;
+  // A blocking activity (for example an OPDS download) is not idle time.
+  lastActivityTime += activityDuration;
 
 #ifdef SIMULATOR
   runSimulatorSmokeTestTick();
