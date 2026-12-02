@@ -1333,7 +1333,7 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, const XLoc
         if (cssStatus == CssParseStatus::Complete || cssStatus == CssParseStatus::RuleLimited ||
             (cssStatus == CssParseStatus::Partial && !retryingPartialCssCache)) {
           // Invalidate section caches so they are rebuilt with the new CSS.
-          Storage.removeDir((cachePath + "/sections").c_str());
+          Storage.removeDir((cachePath + "/layout").c_str());
         } else if (cssStatus == CssParseStatus::Partial) {
           LOG_ERR("EBP", "CSS cache is still partial after rebuild; preserving existing section caches");
         } else {
@@ -1456,7 +1456,7 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, const XLoc
     const CssParseStatus cssStatus = parseCssFiles();
     cssCacheReady = cssStatus != CssParseStatus::Failed;
     if (cssCacheReady) {
-      Storage.removeDir((cachePath + "/sections").c_str());
+      Storage.removeDir((cachePath + "/layout").c_str());
     } else {
       LOG_ERR("EBP", "CSS cache build failed; leaving any existing section caches in place");
     }

@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "CalibreUploadProgress.h"
 #include "activities/Activity.h"
 #include "activities/ScreenTransitionRefresh.h"
 #include "network/CrossPointWebServer.h"
@@ -23,9 +24,7 @@ class CalibreConnectActivity final : public Activity {
   TransferLightPulse transferLight;
   std::string connectedIP;
   std::string connectedSSID;
-  size_t lastProgressReceived = 0;
-  size_t lastProgressTotal = 0;
-  std::string currentUploadName;
+  CalibreUploadProgress progress;
   std::string lastCompleteName;
   unsigned long lastCompleteAt = 0;
   unsigned long lastProcessedCompleteAt = 0;  // Track which server value we've already processed
@@ -51,6 +50,6 @@ class CalibreConnectActivity final : public Activity {
     return webServer && webServer->allowsIdleSleep() && !webServer->isTransferActive();
   }
   // Live upload progress keeps the panel powered (log 20260930T082014Z-2557c0fd-wifi-opds).
-  bool powerOffPanelWhenIdle() const override { return lastProgressTotal == 0; }
+  bool powerOffPanelWhenIdle() const override { return progress.total == 0; }
   bool preventAutoSleep() override { return webServer && webServer->isRunning(); }
 };
