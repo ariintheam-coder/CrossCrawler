@@ -227,6 +227,7 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Books with SD card fonts open and turn pages faster: larger heading sizes keep their glyph metrics in memory, and a page only loads the characters the font cache is missing. Very large stylesheets are no longer re-read on every book open.
 - Faster first-time EPUB indexing: the book's archive stays open through the metadata and table-of-contents passes, chapter sizes are looked up in a few batched passes, and repeated table-of-contents lookups for the same chapter are skipped. After a layout change, the reader returns to your page sooner.
 - EPUB chapters index faster and book fonts load faster on reopen; an SD read or write error no longer throws away a chapter that was already readable, and a damaged page cache is retried before the chapter is rebuilt.
+- Anti-aliased EPUB text pages draw their gray layers in one pass instead of two, and book-font glyphs load from the SD card in fewer, larger reads.
 
 ### Fixed
 - Password fields: while typing, the last character stays readable as a whole character, so an accented or non-Latin character no longer shows as a masked symbol plus a stray byte.
