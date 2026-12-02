@@ -61,6 +61,7 @@ class ZipFile {
 
   struct ZipDetails {
     uint32_t centralDirOffset;
+    size_t eocdOffset;
     uint16_t totalEntries;
     bool isSet;
     uint32_t centralDirSize;
@@ -116,6 +117,8 @@ class ZipFile {
   bool lookupDirectoryTable(const char* filename, FileStatSlim* fileStat, bool& found);
   long getDataOffset(const FileStatSlim& fileStat);
   bool loadZipDetails();
+  bool streamMember(const char* filename, const FileStatSlim& member, Print& out, size_t chunkSize, bool allowEarlyStop,
+                    uint32_t started);
   bool enumerateFilePathsImpl(void* context, void (*callback)(void*, std::string_view));
 
  public:
@@ -128,15 +131,24 @@ class ZipFile {
   bool close();
   bool loadAllFileStatSlims();
   bool getInflatedFileSize(const char* filename, size_t* size);
+  // A size/read pair for one member of an explicitly open archive. Search in
+  // archive order, even when the central directory can't be cached in RAM.
+  bool findFirstOpenMember(const char* filename, FileStatSlim& member);
+  // Use only a member just found on this still-open archive.
+  bool readOpenMemberToStream(const char* filename, const FileStatSlim& member, Print& out, size_t chunkSize,
+                              bool allowEarlyStop = false);
   // Batch lookup: scan ZIP central dir once and fill sizes for matching targets.
   // targets must be sorted by (hash, len). sizes[target.index] receives uncompressedSize.
   // Returns number of targets matched.
   int fillUncompressedSizes(const SizeTarget* targets, size_t targetCount, uint32_t* sizes, size_t sizeCount);
   // Batch lookup for duplicate detection. Targets must be sorted by (hash,
   // len); identities[target.index] receives the ZIP entry's CRC and sizes.
-  // Returns matches, or -1 on open/header/directory read failure.
+  // Returns matches, or -1 on open/header/directory read failure. For callers
+  // that must preserve the cursor's duplicate-name behavior, a nonzero
+  // exactScanEntryLimit requires a complete bounded scan and rejects duplicate
+  // matches or embedded-NUL names.
   int fillEntryIdentities(const EntryTarget* targets, size_t targetCount, EntryIdentity* identities,
-                          size_t identityCount);
+                          size_t identityCount, size_t exactScanEntryLimit = 0);
   // Due to the memory required to run each of these, it is recommended to not preopen the zip file for multiple
   // These functions will open and close the zip as needed
   uint8_t* readFileToMemory(const char* filename, size_t* size = nullptr, bool trailingNullByte = false);

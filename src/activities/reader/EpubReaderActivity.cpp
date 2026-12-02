@@ -7322,8 +7322,11 @@ void EpubReaderActivity::render(RenderLock&& lock) {
           }
           buildPopupPending = !showPopup;
           // Opening at a page: show it before the font prewarm (backgroundBuildTick runs it).
-          // Anchor, relayout and last-page jumps build most of the chapter up front, so keep it there.
-          buildOptions.deferAdvancePrewarm = !anchorJump && !pendingRelayoutReposition &&
+          // Anchor and last-page jumps build most of the chapter up front, so keep it there.
+          // Nearby relayout landings can use on-demand font widths for the first page;
+          // deep restores still benefit from an eager scan before reflowing the prefix.
+          const bool nearbyTarget = !pendingRelayoutReposition || cachedChapterPageNumber <= BUILD_POPUP_PAGE_THRESHOLD;
+          buildOptions.deferAdvancePrewarm = !anchorJump && nearbyTarget &&
                                              target != std::numeric_limits<uint16_t>::max() &&
                                              !buildOptions.isPreview();
           const unsigned long buildStartMs = millis();
