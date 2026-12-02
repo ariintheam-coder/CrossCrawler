@@ -183,5 +183,7 @@ add_subdirectory(plugin_details)
 add_subdirectory(reader_session)
 add_subdirectory(reader_plugin_events)
 add_subdirectory(plugin_event_outbox)
+add_test(NAME SharedBuiltinFontTables
+  COMMAND ${Python3_EXECUTABLE} ${REPO_ROOT}/test/scripts/test_shared_builtin_font_tables.py)
 add_subdirectory(clipping_sync)
 add_subdirectory(xtc_parser)

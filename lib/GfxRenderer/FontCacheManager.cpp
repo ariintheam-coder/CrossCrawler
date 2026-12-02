@@ -59,6 +59,7 @@ void FontCacheManager::releaseSdFontCaches() {
 bool FontCacheManager::prewarmCache(int fontId, const char* utf8Text, uint8_t styleMask,
                                     const PreparationPolicy policy) {
 #if CROSSDINK_SCALABLE_FONTS
+  EpdGlyph decoded;
   ScalableFontAccess access;
 #endif
   // SD card font prewarm path: prewarm all requested styles in one call
@@ -88,7 +89,7 @@ bool FontCacheManager::prewarmCache(int fontId, const char* utf8Text, uint8_t st
         uint32_t cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&text));
         if (!cp) break;
         cp = family.applyLigatures(cp, text, style);
-        const auto gd = family.getGlyphData(cp, style);
+        const auto gd = family.getGlyphData(decoded, cp, style);
         if (!gd.glyph) {
           if (family.hasCodepoint(cp, style)) {
             LOG_ERR("FCM", "TTF metrics preparation failed: U+%04X font=%d style=%d", unsigned(cp), fontId, i);

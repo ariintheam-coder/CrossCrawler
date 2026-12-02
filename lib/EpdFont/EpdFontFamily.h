@@ -1,4 +1,6 @@
 #pragma once
+#include <optional>
+
 #include "EpdFont.h"
 
 class EpdFontFamily {
@@ -20,6 +22,7 @@ class EpdFontFamily {
   struct GlyphData {
     const EpdFontData* fontData;
     const EpdGlyph* glyph;
+    uint32_t index = 0;  // Table index in the owning face, used for compressed bitmaps.
   };
 
   explicit EpdFontFamily(const EpdFont* regular, const EpdFont* bold = nullptr, const EpdFont* italic = nullptr,
@@ -46,9 +49,15 @@ class EpdFontFamily {
   void getTextDimensions(const char* string, int* w, int* h, Style style = REGULAR, int* inkMinY = nullptr,
                          int* inkMaxY = nullptr) const;
   const EpdFontData* getData(Style style = REGULAR) const;
-  GlyphData findGlyphData(uint32_t cp, Style style = REGULAR) const;
-  GlyphData getGlyphData(uint32_t cp, Style style = REGULAR) const;
-  const EpdGlyph* getGlyph(uint32_t cp, Style style = REGULAR) const;
+  GlyphData findGlyphData(EpdGlyph& decoded, uint32_t cp, Style style = REGULAR) const;
+  GlyphData getGlyphData(EpdGlyph& decoded, uint32_t cp, Style style = REGULAR) const;
+  const EpdGlyph* getGlyph(EpdGlyph& decoded, uint32_t cp, Style style = REGULAR) const;
+  // Value form for UI callers that only need the metrics.
+  std::optional<EpdGlyph> getGlyph(uint32_t cp, Style style = REGULAR) const {
+    EpdGlyph decoded;
+    const auto* glyph = getGlyph(decoded, cp, style);
+    return glyph ? std::optional<EpdGlyph>(*glyph) : std::nullopt;
+  }
   // Blank spacing metrics, without replacement-glyph lookup or bitmap allocation.
   uint16_t getSpaceAdvanceX(uint32_t cp, Style style = REGULAR) const;
   uint32_t getFallbackCodepoint(uint32_t cp, Style style = REGULAR) const;

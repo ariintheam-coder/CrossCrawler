@@ -88,6 +88,7 @@ struct SdFontBitmapStorageTest : testing::Test {
   }
 };
 TEST_F(SdFontBitmapStorageTest, ProductionLoadGrowRetainReleaseAndReload) {
+  EpdGlyph decoded;
   SdCardFont font;
   ASSERT_TRUE(font.load("font.cpfont"));
   ASSERT_EQ(font.prewarm("A", 1), 0);
@@ -104,7 +105,7 @@ TEST_F(SdFontBitmapStorageTest, ProductionLoadGrowRetainReleaseAndReload) {
   EXPECT_EQ(byteBufferPool(data->bitmap), MemoryPool::Psram);
   // Incremental growth appends missing glyphs, so check each glyph's own pixels.
   for (uint32_t cp : {uint32_t('A'), uint32_t('B'), uint32_t('C'), 0xFFFDu}) {
-    const auto* glyph = font.getEpdFont()->findGlyph(cp);
+    const auto* glyph = font.getEpdFont()->findGlyph(decoded, cp);
     ASSERT_NE(glyph, nullptr);
     const int start = cp == 0xFFFD ? 24 : (cp - 'A') * 8;
     for (int i = 0; i < 8; ++i) EXPECT_EQ(data->bitmap[glyph->dataOffset + i], start + i);

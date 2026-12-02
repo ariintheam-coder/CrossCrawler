@@ -161,6 +161,7 @@ void checkUniqueCodepointSet() {
 }  // namespace
 
 int main() {
+  EpdGlyph decoded;
   checkUniqueCodepointSet();
   auto dir = std::filesystem::temp_directory_path() / "crossdink-font-interval-tests";
   std::filesystem::create_directories(dir);
@@ -233,7 +234,7 @@ int main() {
         "Mixed fixture: 3 distinct tables x (3 BMP + 2 full): old=180 B new=%zu B saved=54 B (table payload only)\n",
         arrayBytes());
     assert(font.prewarm("A\xF0\x90\x80\x80", 0x03, true) == 0);
-    assert(font.getEpdFont(0)->getGlyph(0x10000)->advanceX == advance(reference(mixed, 0x10000), 0));
+    assert(font.getEpdFont(0)->getGlyph(decoded, 0x10000)->advanceX == advance(reference(mixed, 0x10000), 0));
     const uint32_t cps[] = {0x41, 0x10000};
     assert(font.buildAdvanceTableForCodepoints(cps, 2, false, false, 0x03) == 0);
     assert(font.getAdvance(0x10000, 1) == advance(reference(mixed, 0x10000), 1));
