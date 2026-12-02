@@ -56,6 +56,16 @@ class Section {
     std::string tmpSectionPath;
     bool reusedHtml = false;
     bool pageCompletionFailed = false;
+    bool previousCacheCompatible = false;
+    bool previousBuildComplete = false;
+    uint16_t previousPageCount = 0;
+    uint16_t previousBuiltPageCount = 0;
+    uint32_t previousProtectedImageUnits = 0;
+    uint32_t previousBaseLayoutSignature = 0;
+    bool previousPublisherFontsEnabled = false;
+    uint32_t previousPublisherFontFaces = 0;
+    uint32_t previousPublisherFaceSignature = 0;
+    uint32_t previousPublisherLoadedFaces = 0;
     CssParser* cssParser = nullptr;
     // HTML byte progress, for estimating the section's total page count while it's still building.
     uint32_t bytesConsumed = 0;
@@ -90,6 +100,8 @@ class Section {
   uint32_t publisherFaceSignature_ = 0;
   uint32_t publisherLoadedFaces_ = 0;
   bool writePublisherFontState();
+  void resetLoadedCacheState();
+  void restoreFailedBuildState(const BuildContext& context);
   bool writeSectionFileHeader(const ReaderRenderSpec& spec);
   uint32_t onPageComplete(std::unique_ptr<Page> page);
   bool ensureBuildFileOpen();

@@ -401,7 +401,10 @@ ReaderRenderSpec readerRenderSpecForProfile(const int fontId, const uint16_t vie
   return spec;
 }
 
-void ensureReaderSdFontLoaded(GfxRenderer& renderer, const Epub* epub) {
+void ensureReaderSdFontLoaded(GfxRenderer& renderer, Epub* epub) {
+  if (epub && SETTINGS.embeddedStyle && !epub->ensureCssCache()) {
+    LOG_ERR("READER", "Could not prepare requested embedded styles");
+  }
   const auto* css = epub ? epub->getCssParser() : nullptr;
   const bool useCssSizes =
       SETTINGS.embeddedStyle && normalizeRenderMode(SETTINGS.epubRenderMode) != EpubRenderMode::Light;
@@ -2452,6 +2455,7 @@ void EpubReaderActivity::onEnter() {
   Activity::onEnter();
   showOpeningFeedback();
   pageLoadRetryCount = 0;
+  sectionCacheRepair.reset();
   touchReaderDrawerState = initialReaderDrawerState(mappedInput.hasTouchHardware());
 
   MemoryBudget::logEpubHeapPools("reader enter");
@@ -3064,11 +3068,13 @@ bool EpubReaderActivity::backgroundBuildTick() {
       LOG_ERR("ERS", "Background section build suspended for low heap; not retrying for this section");
       return false;
     }
+    sectionCacheRepair.markFailed(currentSpineIndex);
     section.reset();
     requestUpdate();
     return false;
   }
   if (section->isBuildComplete()) {
+    sectionCacheRepair.markCommitted(currentSpineIndex);
     const bool repositioned = applyDeferredReposition();
     (void)repositioned;
     requestUpdate();
@@ -3811,6 +3817,7 @@ void EpubReaderActivity::loop() {
         if (!started) {
           partialRebuildStartFailed = true;
           LOG_ERR("ERS", "Failed to start deferred partial extension build");
+          sectionCacheRepair.markFailed(currentSpineIndex);
         } else {
           LOG_DBG("ERS", "Reader near partial watermark (%d/%d), resuming extension build", section->currentPage,
                   section->pageCount);
@@ -7070,6 +7077,18 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     automaticPageTurnActive = false;
   };
 
+  const auto showPageLoadError = [this, &showPendingSyncSaveError]() {
+    renderer.clearScreen(ReaderUtils::readerBackgroundColor());
+    openingFeedback.finish();
+    renderer.drawCenteredText(UI_12_FONT_ID, ReaderUtils::messageCenterY(renderer), tr(STR_PAGE_LOAD_ERROR),
+                              ReaderUtils::readerForegroundBlack(), EpdFontFamily::BOLD);
+    renderStatusBar();
+    renderer.displayBuffer();
+    pageBufferStale.store(false, std::memory_order_relaxed);
+    automaticPageTurnActive = false;
+    showPendingSyncSaveError();
+  };
+
   const auto showIndexingPopup = [this]() {
     // showIndexing's drawPopup() refreshes the panel itself; a second refresh of the same frame cost ~0.55-0.7 s.
     openingFeedback.showIndexing(renderer);
@@ -7085,6 +7104,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     }
     if (section && section->isBuilding()) {
       section->suspendBuild();
+      if (section->isPartial()) sectionCacheRepair.markCommitted(currentSpineIndex);
     }
     buildCancelledForBack = true;
     automaticPageTurnActive = false;
@@ -7122,6 +7142,11 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   // based bounds of book, show end of book screen
   if (currentSpineIndex > epub->getSpineItemsCount()) {
     currentSpineIndex = epub->getSpineItemsCount();
+  }
+  sectionCacheRepair.resetForSpine(currentSpineIndex);
+  if (sectionCacheRepair.hasFailed(currentSpineIndex)) {
+    showPageLoadError();
+    return;
   }
 
   // Show end of book screen
@@ -7172,11 +7197,20 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     const EpubRenderMode selectedRenderMode = normalizeRenderMode(SETTINGS.epubRenderMode);
     EpubRenderMode usedRenderMode = selectedRenderMode;
     const bool buildingFootnotePreview = !pendingFootnotePreviewAnchor.empty();
+    const bool forceCacheRepair = sectionCacheRepair.shouldBypassCache(currentSpineIndex);
     bool loadedSection = false;
     bool safeModeBuildSucceeded = false;
     partialRebuildStartFailed = false;
     partialRebuildAbortedForLowMemory = false;
     auto loadSectionWithFont = [&](const int fontId, const EpubRenderMode renderMode) {
+      if (forceCacheRepair) {
+        // The section header can be valid while a page payload is permanently
+        // damaged. Skip it and rebuild from the retained XHTML source.
+        LOG_INF("ERS", "Rebuilding damaged section cache from XHTML (spine=%d)", currentSpineIndex);
+        activeSectionFontId = fontId;
+        usedRenderMode = renderMode;
+        return false;
+      }
       const std::string cacheSuffix = buildingFootnotePreview
                                           ? footnotePreviewCacheSuffix(renderMode, pendingFootnotePreviewAnchor)
                                           : std::string(sectionCacheSuffixForRenderMode(renderMode));
@@ -7448,6 +7482,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
       }
 
       if (!fallbackBuildSucceeded) {
+        if (forceCacheRepair) sectionCacheRepair.markFailed(currentSpineIndex);
         if (layoutAbortedForLowMemory) {
           LOG_ERR("ERS", "EPUB section layout aborted for low heap; chapter exceeds safe layout memory");
         }
@@ -7708,6 +7743,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
       LOG_ERR("ERS", "Blocking build stopped for low heap; retaining %u readable partial pages", section->pageCount);
       queueLowMemoryLayoutAlert(false);
     } else {
+      sectionCacheRepair.markFailed(currentSpineIndex);
       section.reset();
       showBuildError();
       return;
@@ -7776,11 +7812,19 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     const bool prerendered = p != nullptr;
     if (!p) p = section->loadPage(section->currentPage);
     if (!p) {
+      if (sectionCacheRepair.isStaging(currentSpineIndex)) {
+        LOG_ERR("ERS", "Page read still failed after rebuilding section cache (spine=%d, page=%d)", currentSpineIndex,
+                section->currentPage);
+        sectionCacheRepair.markFailed(currentSpineIndex);
+        pageLoadRetryCount = 0;
+        showPageLoadError();
+        return;
+      }
       pageLoadRetryCount++;
       if (pageLoadRetryCount <= MAX_PAGE_LOAD_RETRIES) {
-        LOG_ERR("ERS", "Failed to load page from SD (retry %d) - clearing section cache", pageLoadRetryCount);
+        LOG_ERR("ERS", "Failed to load page from SD (retry %d); keeping committed section cache", pageLoadRetryCount);
+        nextPageNumber = section->currentPage;
         section->abandonBuild();
-        section->clearCache();
         section.reset();
         requestUpdate();
         automaticPageTurnActive = false;
@@ -7788,20 +7832,21 @@ void EpubReaderActivity::render(RenderLock&& lock) {
         return;
       }
 
-      LOG_ERR("ERS", "Failed to load page from SD after %d retries", pageLoadRetryCount);
+      LOG_ERR("ERS", "Page read failed after %d retries; rebuilding from XHTML", pageLoadRetryCount);
+      sectionCacheRepair.begin(currentSpineIndex);
       pageLoadRetryCount = 0;
-      renderer.clearScreen(ReaderUtils::readerBackgroundColor());
-      openingFeedback.finish();
-      renderer.drawCenteredText(UI_12_FONT_ID, ReaderUtils::messageCenterY(renderer), tr(STR_PAGE_LOAD_ERROR),
-                                ReaderUtils::readerForegroundBlack(), EpdFontFamily::BOLD);
-      renderStatusBar();
-      renderer.displayBuffer();
-      pageBufferStale.store(false, std::memory_order_relaxed);
+      nextPageNumber = section->currentPage;
+      section->abandonBuild();
+      section.reset();
+      requestUpdate();
       automaticPageTurnActive = false;
       showPendingSyncSaveError();
       return;
     }
     pageLoadRetryCount = 0;
+    if (sectionCacheRepair.isStaging(currentSpineIndex) && !section->isBuilding()) {
+      sectionCacheRepair.markCommitted(currentSpineIndex);
+    }
     if (showOpeningFeedback()) renderer.clearScreen(ReaderUtils::readerBackgroundColor());
 
     // Preview pages are transient note windows, not full chapter pages with reusable footnote metadata.
@@ -8104,16 +8149,20 @@ bool EpubReaderActivity::joinImageCacheWorker(const bool cancel) {
 }
 
 bool EpubReaderActivity::isRelayoutCatchUpComplete() const {
-  if (!pendingRelayoutReposition || !section) {
-    return !pendingRelayoutReposition;
-  }
+  if (!pendingRelayoutReposition) return true;
+  return section && isRelayoutCatchUpComplete(*section);
+}
 
-  bool positionResolved = static_cast<int>(section->pageCount) > cachedChapterPageNumber;
+bool EpubReaderActivity::isRelayoutCatchUpComplete(const Section& candidate) const {
+  if (!pendingRelayoutReposition) return true;
+
+  bool positionResolved = static_cast<int>(candidate.pageCount) > cachedChapterPageNumber;
   if (cachedVisibleTextOffset) {
-    positionResolved = section->getPageForVisibleTextOffset(*cachedVisibleTextOffset).has_value();
+    positionResolved = candidate.getPageForVisibleTextOffset(*cachedVisibleTextOffset).has_value();
   } else if (cachedPageParagraphIndex != UINT16_MAX) {
-    positionResolved = section->isBuilding() ? section->findParagraphDuringBuild(cachedPageParagraphIndex).has_value()
-                                             : section->getPageForParagraphIndex(cachedPageParagraphIndex).has_value();
+    positionResolved = candidate.isBuilding()
+                           ? candidate.findParagraphDuringBuild(cachedPageParagraphIndex).has_value()
+                           : candidate.getPageForParagraphIndex(cachedPageParagraphIndex).has_value();
   }
   // A previous finalized cache may cover the entire chapter. Wait only until
   // the current reading position is available; incremental indexing then keeps

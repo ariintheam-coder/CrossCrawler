@@ -74,6 +74,12 @@ bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fo
     if (usePsramPlanes) {
       LOG_INF("EPS", "Using PSRAM grayscale planes: bytes=%u count=%u", static_cast<unsigned>(planeBytes),
               msbPlaneBuf ? 2U : 1U);
+    } else {
+#if defined(ENABLE_SERIAL_LOG) && defined(LOG_LEVEL) && LOG_LEVEL >= 2
+      const auto heap = MemoryBudget::snapshot();
+      LOG_DBG("EPS", "Using internal grayscale planes: bytes=%u count=%u free=%u max=%u",
+              static_cast<unsigned>(planeBytes), msbPlaneBuf ? 2U : 1U, heap.freeHeap, heap.maxAllocHeap);
+#endif
     }
     renderPlaneToBuffer(GfxRenderer::GRAYSCALE_LSB, lsbPlaneBuf.get());
     if (cancelled("plane-lsb")) return abortGrayscale();
@@ -105,6 +111,13 @@ bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fo
     // Controller writes and the BW snapshot fallback both need the refresh to
     // be complete when the whole-plane allocation cannot be satisfied.
     renderer.waitRefreshComplete();
+#if defined(ENABLE_SERIAL_LOG) && defined(LOG_LEVEL) && LOG_LEVEL >= 2
+    const auto internal = MemoryBudget::snapshot();
+    const auto psram = MemoryBudget::psramSnapshot();
+    LOG_DBG("EPS", "Grayscale plane staging unavailable; using strip scratch (plane=%u internal=%u/%u psram=%u/%u)",
+            static_cast<unsigned>(planeBytes), internal.freeHeap, internal.maxAllocHeap, psram.freeHeap,
+            psram.maxAllocHeap);
+#endif
   }
 
   const size_t requiredScratchSize = static_cast<size_t>(displayWidthBytes) * GRAYSCALE_STRIP_ROWS;

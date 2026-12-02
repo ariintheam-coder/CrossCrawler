@@ -129,17 +129,21 @@ struct Runtime {
   ~Runtime() { liveRuntime = nullptr; }
   // The worker lane's runtime is never destroyed and never registers as live.
   struct Worker {};
-  explicit Runtime(Worker) : pixelCapacity(WorkerPixelBytes) {}
+  explicit Runtime(Worker) : pixelRegionBytes(WorkerPixelBytes / 2) {}
   HeapByteBuffer workspace;
   FontLoadError beginError = FontLoadError::None;
   HeapByteBuffer pixels;
+  HeapByteBuffer pixelRegions[2];
   FixedArenaAllocator allocator;
   PixelEntry* pixelEntries = nullptr;
   MetricEntry* metricEntries = nullptr;
   KerningEntry* kerningEntries = nullptr;
-  uint8_t* pixelData = nullptr;
-  size_t pixelCapacity = PixelBytes;
+  // Two halves rotate so a full arena turnover drops only the older glyph
+  // generation instead of invalidating every bitmap at once.
+  uint8_t* pixelRegionData[2] = {};
+  size_t pixelRegionBytes = PixelBytes / 2;
   size_t pixelUsed = 0;
+  uint8_t pixelRegion = 0;
   uint32_t nextCacheId = 1;
   uint16_t failedMetricWidth = 0;
   uint16_t failedMetricHeight = 0;
@@ -172,8 +176,20 @@ struct Runtime {
 
   void clearPixels() {
     pixelUsed = 0;
+    pixelRegion = 0;
     if (pixelEntries)
       for (size_t i = 0; i < PixelCacheSlots; ++i) pixelEntries[i] = PixelEntry{};
+  }
+
+  void recyclePixelRegion(const uint8_t region) {
+    const size_t regionStart = size_t(region) * pixelRegionBytes;
+    const size_t regionEnd = regionStart + pixelRegionBytes;
+    for (size_t i = 0; i < PixelCacheSlots; ++i) {
+      const auto& entry = pixelEntries[i];
+      if (entry.key && entry.offset >= regionStart && entry.offset < regionEnd) pixelEntries[i] = PixelEntry{};
+    }
+    pixelRegion = region;
+    pixelUsed = 0;
   }
 
   void clearMetrics() {
@@ -236,7 +252,10 @@ struct Runtime {
                               uint8_t points, uint8_t width, uint8_t height) {
     const uint64_t key = cacheKey(cacheId, glyphOrCodepoint, points);
     auto& entry = cacheEntry(pixelEntries, cacheIndex(cacheId, glyphOrCodepoint, points, PixelCacheSlots), key);
-    if (entry.key == key) return pixelData + entry.offset;
+    if (entry.key == key) {
+      const size_t region = entry.offset / pixelRegionBytes;
+      return pixelRegionData[region] + (entry.offset % pixelRegionBytes);
+    }
 
     allocator.clearFailure();
     const auto* bitmap =
@@ -247,10 +266,13 @@ struct Runtime {
     lastBitmapHeight = bitmap ? bitmap->height : 0;
     if (!bitmap || bitmap->width != width || bitmap->height != height) return nullptr;
     const size_t bytes = (size_t(width) * height + 3) / 4;
-    if (!bytes || bytes > pixelCapacity) return nullptr;
-    if (pixelUsed + bytes > pixelCapacity) clearPixels();
+    // Adapter glyph dimensions are 8-bit, so real glyphs fit comfortably in
+    // one region. Keep the bound explicit in case the renderer grows later.
+    if (!bytes || bytes > pixelRegionBytes) return nullptr;
+    if (pixelUsed + bytes > pixelRegionBytes) recyclePixelRegion(pixelRegion ^ 1U);
 
-    auto* dest = pixelData + pixelUsed;
+    const size_t offset = size_t(pixelRegion) * pixelRegionBytes + pixelUsed;
+    auto* dest = pixelRegionData[pixelRegion] + pixelUsed;
     std::memset(dest, 0, bytes);
     for (unsigned y = 0; y < bitmap->height; ++y) {
       const uint8_t* row = bitmap->pixels + size_t(y) * bitmap->width;
@@ -263,7 +285,7 @@ struct Runtime {
         dest[index / 4] |= coverage << (6 - (index % 4) * 2);
       }
     }
-    entry = {key, pixelUsed};
+    entry = {key, offset};
     pixelUsed += bytes;
     return dest;
   }
@@ -272,25 +294,31 @@ struct Runtime {
   bool begin(const size_t (&workspaceOptions)[3], freeink::font::FtLibrary* library) {
     if (workspace) return true;
     beginError = FontLoadError::Memory;
-    const size_t pixelArenaBytes = CacheTableBytes + pixelCapacity;
+    const size_t pixelArenaBytes = CacheTableBytes + 2 * pixelRegionBytes;
     // Persistent PSRAM arenas bound all FreeType scratch and cached coverage;
     // neither belongs on the render stack or in scarce internal DRAM.
     HeapByteBuffer w;
     HeapByteBuffer p;
+    HeapByteBuffer region0;
+    HeapByteBuffer region1;
     size_t workspaceBytes = 0;
     for (const size_t candidate : workspaceOptions) {
       w = makeAlignedByteBufferNoThrow(candidate, Pool);
-      if (w) p = makeAlignedByteBufferNoThrow(pixelArenaBytes, Pool);
-      if (w && p) {
+      if (w) p = makeAlignedByteBufferNoThrow(CacheTableBytes, Pool);
+      if (p) region0 = makeAlignedByteBufferNoThrow(pixelRegionBytes, Pool);
+      if (region0) region1 = makeAlignedByteBufferNoThrow(pixelRegionBytes, Pool);
+      if (w && p && region0 && region1) {
         workspaceBytes = candidate;
         break;
       }
       w.reset();
       p.reset();
+      region0.reset();
+      region1.reset();
     }
     if (workspaceBytes && workspaceBytes != workspaceOptions[0])
       LOG_DBG("TTF", "Using %u-byte fallback font arena", unsigned(workspaceBytes));
-    if (!w || !p || !allocator.initialize(w.get(), workspaceBytes)) {
+    if (!w || !p || !region0 || !region1 || !allocator.initialize(w.get(), workspaceBytes)) {
       const auto heap = byteHeapSnapshot(Pool);
       LOG_ERR("TTF", "Cannot allocate font arenas (tried %u/%u/%u + %u bytes; pool free=%u largest=%u)",
               unsigned(workspaceOptions[0]), unsigned(workspaceOptions[1]), unsigned(workspaceOptions[2]),
@@ -307,11 +335,14 @@ struct Runtime {
       return false;
     }
     pixels = std::move(p);
+    pixelRegions[0] = std::move(region0);
+    pixelRegions[1] = std::move(region1);
     beginError = FontLoadError::None;
     pixelEntries = reinterpret_cast<PixelEntry*>(pixels.get());
     metricEntries = reinterpret_cast<MetricEntry*>(pixels.get() + PixelTableBytes);
     kerningEntries = reinterpret_cast<KerningEntry*>(pixels.get() + PixelTableBytes + MetricTableBytes);
-    pixelData = pixels.get() + CacheTableBytes;
+    pixelRegionData[0] = pixelRegions[0].get();
+    pixelRegionData[1] = pixelRegions[1].get();
     clearCaches();
     return true;
   }

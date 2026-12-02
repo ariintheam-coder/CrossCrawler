@@ -72,6 +72,14 @@ inline PsramSnapshot psramSnapshot() {
 #endif
 }
 
+// Allocations over 512 B try PSRAM first on S3 firmware, so a vector reserve is
+// bounded by whichever pool has the larger free block.
+inline HeapSnapshot largestPoolSnapshot() {
+  const auto internal = snapshot();
+  const auto psram = psramSnapshot();
+  return psram.maxAllocHeap > internal.maxAllocHeap ? HeapSnapshot{psram.freeHeap, psram.maxAllocHeap} : internal;
+}
+
 inline void logEpubHeapPools(const char* stage) {
   const auto internal = snapshot();
   const auto psram = psramSnapshot();

@@ -121,4 +121,41 @@ TEST(SectionPageIndexPersistence, SerializationFailureStopsWithoutPublishingLate
   EXPECT_EQ(offsets.anchorMap, 0U);
   EXPECT_EQ(offsets.paragraph, 0U);
 }
+
+TEST(SectionPageIndexPersistence, SectionWrites1024PagesInColumnRuns) {
+  const auto index = makeIndex(1024);
+  const std::vector<Anchor> noAnchors;
+  FsFile file;
+  SectionPageIndexOffsets offsets;
+
+  ASSERT_TRUE(writeSectionPageIndex(
+      file, index, [](FsFile& output) { return serialization::tryWritePod(output, uint16_t{0}); }, offsets));
+
+  EXPECT_EQ(file.bytes, baselineBytes({}, index, noAnchors));
+  EXPECT_EQ(file.writeCalls, 5U * (1024 / 64) + 2U);  // 64-entry runs per column, plus anchor and count.
+}
+
+TEST(SectionPageIndexPersistence, ReverseLookupReadsBoundedChunksAndPreservesFirstMatchSemantics) {
+  FsFile file;
+  constexpr uint16_t count = 1024;
+  for (uint16_t page = 0; page < count; ++page) appendPod(file.bytes, static_cast<uint16_t>(page / 3));
+
+  EXPECT_EQ(findSectionPageAtOrAfter(file, 0, count, 0), 0);
+  EXPECT_EQ(file.readCalls, 1U);
+  EXPECT_EQ(findSectionPageAtOrAfter(file, 0, count, 20), 60);
+  EXPECT_EQ(findSectionPageAtOrAfter(file, 0, count, 21), 63);
+
+  file.readCalls = 0;
+  file.seekCalls = 0;
+  EXPECT_EQ(findSectionPageAtOrAfter(file, 0, count, 400), 1023);
+  EXPECT_EQ(file.readCalls, 16U);  // 16 reads of 128 bytes instead of 1,024 scalar reads.
+  EXPECT_EQ(file.seekCalls, 1U);   // One starting seek for the whole scan.
+
+  file.readCalls = 0;
+  file.seekCalls = 0;
+  file.failReadCall = 2;
+  EXPECT_EQ(findSectionPageAtOrAfter(file, 0, count, 400), std::nullopt);
+  EXPECT_EQ(file.readCalls, 2U);
+  EXPECT_EQ(file.seekCalls, 1U);
+}
 }  // namespace

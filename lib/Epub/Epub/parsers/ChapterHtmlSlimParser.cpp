@@ -4780,6 +4780,20 @@ ChapterHtmlSlimParser::ParseStatus ChapterHtmlSlimParser::parseStep() {
     done = parseFile_.available() == 0;
   }
   const XML_Status parseStatus = XML_ParseBuffer(activeParser, static_cast<int>(len), done);
+  if (cssParser && cssParser->hasCacheLookupFailure()) {
+    LOG_ERR("EHP", "CSS rule read failed during chapter layout");
+    return ParseStatus::Error;
+  }
+  // Expat OOM or a low-heap stop must not be mistaken for malformed markup and
+  // committed as a truncated chapter.
+  if (parseStatus == XML_STATUS_ERROR && XML_GetErrorCode(activeParser) == XML_ERROR_NO_MEMORY) {
+    LOG_ERR("EHP", "XML parser ran out of memory");
+    lowMemoryAbort = true;
+  }
+  if (lowMemoryAbort) {
+    LOG_ERR("EHP", "Aborting section parse due to low heap");
+    return ParseStatus::Error;
+  }
   if (parseStatus == XML_STATUS_ERROR && !previewStopRequested) {
     if (htmlEnded_) {
       LOG_DBG("EHP", "Ignoring trailing data after </html>: %s", XML_ErrorString(XML_GetErrorCode(activeParser)));
@@ -4792,11 +4806,6 @@ ChapterHtmlSlimParser::ParseStatus ChapterHtmlSlimParser::parseStep() {
     }
     malformedMarkupTruncated = true;
     return ParseStatus::Done;
-  }
-
-  if (lowMemoryAbort) {
-    LOG_ERR("EHP", "Aborting section parse due to low heap");
-    return ParseStatus::Error;
   }
 
   if (done || previewStopRequested || parseStatus == XML_STATUS_SUSPENDED) {
@@ -4843,6 +4852,12 @@ bool ChapterHtmlSlimParser::finishParse() {
       blockStyleBuf_ = nullptr;
       return false;
     }
+  }
+
+  if (cssParser && cssParser->hasCacheLookupFailure()) {
+    LOG_ERR("EHP", "CSS rule read failed while finishing chapter layout");
+    abortParse();
+    return false;
   }
 
   // Process last page if there is still text

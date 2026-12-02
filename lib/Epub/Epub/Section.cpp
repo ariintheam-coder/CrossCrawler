@@ -257,12 +257,13 @@ void Section::releaseBuildFile() {
     return;
   }
   if (file) {
-    file.flush();
     if (!file.sync()) {
       LOG_ERR("SCT", "Failed to sync incremental section temp file before release");
+      build_->pageCompletionFailed = true;
     }
     if (!file.close()) {
       LOG_ERR("SCT", "Failed to close incremental section temp file before progress save");
+      build_->pageCompletionFailed = true;
     }
   }
   if (build_->parser) {
@@ -362,13 +363,13 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     if (!serialization::tryReadPod(file, magic)) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: could not read cache magic");
-      clearCache();
       return false;
     }
     if (magic != SECTION_CACHE_MAGIC) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: cache magic mismatch");
       clearCache();
+      resetLoadedCacheState();
       return false;
     }
 
@@ -376,7 +377,6 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     if (!serialization::tryReadPod(file, version)) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: could not read version");
-      clearCache();
       return false;
     }
     if (version != SECTION_FILE_VERSION && version != SECTION_FILE_PARTIAL_VERSION) {
@@ -385,6 +385,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
       // Expected after a firmware update changes the layout format.
       LOG_INF("SCT", "Stale section cache v%u (current v%u), rebuilding", version, SECTION_FILE_VERSION);
       clearCache();
+      resetLoadedCacheState();
       return false;
     }
     filePartial = (version == SECTION_FILE_PARTIAL_VERSION);
@@ -419,7 +420,6 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
         !serialization::tryReadPod(file, filePublisherFontSignature)) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: truncated section header");
-      clearCache();
       return false;
     }
 
@@ -443,7 +443,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
               fileImageRendering, spec.imageRendering, fileFocusReadingEnabled, spec.focusReadingEnabled,
               fileGuideReadingEnabled, spec.guideReadingEnabled, fileWordSpacing, spec.wordSpacing, fileRenderMode,
               static_cast<uint8_t>(spec.renderMode));
-      clearCache();
+      resetLoadedCacheState();
       return false;
     }
   }
@@ -454,7 +454,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
       !renderer.restoreBookFonts(requiredFaces, loadedFaces, faceSignature)) {
     file.close();
     LOG_ERR("SCT", "Publisher font availability changed");
-    clearCache();
+    resetLoadedCacheState();
     return false;
   }
 
@@ -466,13 +466,11 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
   if (!serialization::tryReadPod(file, pageCount)) {
     file.close();
     LOG_ERR("SCT", "Deserialization failed: missing page count");
-    clearCache();
     return false;
   }
   if (!serialization::tryReadPod(file, partialProtectedImageUnits_)) {
     file.close();
     LOG_ERR("SCT", "Deserialization failed: missing protected image units");
-    clearCache();
     pageCount = 0;
     return false;
   }
@@ -484,7 +482,6 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     if (!file.seek(HEADER_SIZE - sizeof(uint32_t)) || !serialization::tryReadPod(file, visibleTextLutOffset)) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: missing partial trailer offset");
-      clearCache();
       pageCount = 0;
       return false;
     }
@@ -495,7 +492,6 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     if (!trailerValid) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: malformed partial section");
-      clearCache();
       pageCount = 0;
       return false;
     }
@@ -503,7 +499,6 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
         !serialization::tryReadPod(file, partialTotalBytes_)) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: truncated partial trailer");
-      clearCache();
       pageCount = 0;
       return false;
     }
@@ -521,6 +516,23 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
   // Explicit close() required: member variable persists beyond function scope
   file.close();
   return true;
+}
+
+void Section::resetLoadedCacheState() {
+  pageCount = 0;
+  builtPageCount_ = 0;
+  buildComplete_ = false;
+  partial_ = false;
+  partialPageCount_ = 0;
+  partialProtectedImageUnits_ = 0;
+  partialBytesConsumed_ = 0;
+  partialTotalBytes_ = 0;
+  protectedImageUnits_ = 0;
+  baseLayoutSignature_ = 0;
+  publisherFontsEnabled_ = false;
+  publisherFontFaces_ = 0;
+  publisherFaceSignature_ = 0;
+  publisherLoadedFaces_ = 0;
 }
 
 // Your updated class method (assuming you are using the 'SD' object, which is a wrapper for a specific filesystem)
@@ -549,6 +561,39 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
                                 bool* imagesWereSuppressed, bool* layoutAbortedForLowMemory,
                                 const SectionBuildOptions buildOptions) {
   [[maybe_unused]] const uint32_t buildStartedMs = millis();
+  const bool previousCacheCompatible = pageCount > 0 && baseLayoutSignature_ == readerRenderSpecSignature(spec);
+  const uint32_t previousPageCount = pageCount;
+  const uint32_t previousBuiltPageCount = builtPageCount_;
+  const uint32_t previousProtectedImageUnits = protectedImageUnits_;
+  const bool previousBuildComplete = buildComplete_;
+  const uint32_t previousBaseLayoutSignature = baseLayoutSignature_;
+  const bool previousPublisherFontsEnabled = publisherFontsEnabled_;
+  const uint32_t previousPublisherFontFaces = publisherFontFaces_;
+  const uint32_t previousPublisherFaceSignature = publisherFaceSignature_;
+  const uint32_t previousPublisherLoadedFaces = publisherLoadedFaces_;
+  bool replacementCommitted = false;
+  const ScopedCleanup restorePageCounts{
+      [this, &replacementCommitted, previousCacheCompatible, previousPageCount, previousBuiltPageCount,
+       previousProtectedImageUnits, previousBuildComplete, previousBaseLayoutSignature, previousPublisherFontsEnabled,
+       previousPublisherFontFaces, previousPublisherFaceSignature, previousPublisherLoadedFaces] {
+        if (replacementCommitted) return;
+        baseLayoutSignature_ = previousBaseLayoutSignature;
+        publisherFontsEnabled_ = previousPublisherFontsEnabled;
+        publisherFontFaces_ = previousPublisherFontFaces;
+        publisherFaceSignature_ = previousPublisherFaceSignature;
+        publisherLoadedFaces_ = previousPublisherLoadedFaces;
+        pageCount = previousCacheCompatible ? previousPageCount : 0;
+        builtPageCount_ = previousCacheCompatible ? previousBuiltPageCount : 0;
+        protectedImageUnits_ = previousCacheCompatible ? previousProtectedImageUnits : 0;
+        buildComplete_ = previousCacheCompatible && previousBuildComplete;
+        if (!previousCacheCompatible) {
+          partial_ = false;
+          partialPageCount_ = 0;
+          partialProtectedImageUnits_ = 0;
+          partialBytesConsumed_ = 0;
+          partialTotalBytes_ = 0;
+        }
+      }};
   const int fontId = spec.fontId;
   const float lineCompression = spec.lineCompression;
   const bool extraParagraphSpacing = spec.extraParagraphSpacing;
@@ -659,7 +704,6 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
 
     // Retry logic for SD card timing issues
     bool streamed = false;
-    uint32_t fileSize = 0;
     for (int attempt = 0; attempt < 3 && !streamed; attempt++) {
       if (attempt > 0) {
         LOG_DBG("SCT", "Retrying stream (attempt %d)...", attempt + 1);
@@ -678,9 +722,10 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
       const size_t htmlStreamChunkSize = sectionHtmlStreamChunkSize(buildOptions.isPreview());
       prepareSectionZipInflate(renderer, fontId);
       streamed = epub->readItemContentsToStream(localPath, tmpHtml, htmlStreamChunkSize);
-      fileSize = tmpHtml.size();
-      // Explicitly close() file before calling Storage.remove()
-      tmpHtml.close();
+      const bool synced = !streamed || tmpHtml.sync();
+      const bool closed = tmpHtml.close();
+      streamed = streamed && synced && closed;
+      if (!synced || !closed) LOG_ERR("SCT", "Failed to sync or close streamed chapter HTML");
 
       // If streaming failed, remove the incomplete file immediately
       if (!streamed && Storage.exists(tmpHtmlPath.c_str())) {
@@ -742,6 +787,7 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
   if (embeddedStyle) {
     cssParser = epub->getCssParser();
     if (cssParser) {
+      const bool cssCacheExisted = cssParser->hasCache();
       const auto cssHeapBefore = MemoryBudget::snapshot();
       const bool cssLoaded = cssParser->loadFromCache();
       const auto cssHeapAfter = MemoryBudget::snapshot();
@@ -753,8 +799,18 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
               static_cast<int32_t>(cssHeapAfter.freeHeap) - static_cast<int32_t>(cssHeapBefore.freeHeap),
               cssHeapBefore.maxAllocHeap, cssHeapAfter.maxAllocHeap,
               static_cast<int32_t>(cssHeapAfter.maxAllocHeap) - static_cast<int32_t>(cssHeapBefore.maxAllocHeap));
-      if (!cssLoaded) {
+      if (!cssLoaded && !cssCacheExisted) {
+        // No stylesheet cache to read (e.g. CSS parse failed): lay out unstyled as before.
         LOG_ERR("SCT", "Failed to load CSS from cache");
+      } else if (!cssLoaded) {
+        // A cache that exists but cannot be read is a storage/heap fault; an unstyled
+        // layout would be persisted as styled, so keep the previous section instead.
+        LOG_ERR("SCT", "Could not hydrate CSS cache; preserving the previous section cache");
+        cssParser->clear();
+        file.close();
+        Storage.remove(tmpSectionPath.c_str());
+        cleanupTempHtml();
+        return false;
       }
     }
   }
@@ -826,6 +882,12 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
       break;
     }
     const auto status = visitor.parseStep();
+    if (pageCompletionFailed) {
+      // A failed page write is terminal for this temp file; stop parsing the chapter now.
+      visitor.abortParse();
+      success = false;
+      break;
+    }
     if (status == ChapterHtmlSlimParser::ParseStatus::Error) {
       visitor.abortParse();
       success = false;
@@ -926,7 +988,12 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
   }
   [[maybe_unused]] const uint32_t sectionBytes = static_cast<uint32_t>(file.size());
   // Explicit close() required: member variable persists beyond function scope
-  file.close();
+  if (!file.close()) {
+    LOG_ERR("SCT", "Failed to close finalized temporary section cache");
+    Storage.remove(tmpSectionPath.c_str());
+    if (cssParser) cssParser->clear();
+    return false;
+  }
   if (!promoteSectionCache(tmpSectionPath, filePath)) {
     LOG_ERR("SCT", "Failed to promote temp section cache into place");
     Storage.remove(tmpSectionPath.c_str());
@@ -944,6 +1011,7 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
   LOG_DBG("SCT", "Section built: spine=%d pages=%u bytes=%lu html=%lu ms=%lu", spineIndex, pageCount,
           static_cast<unsigned long>(sectionBytes), static_cast<unsigned long>(spineItemBytes(*epub, spineIndex)),
           static_cast<unsigned long>(millis() - buildStartedMs));
+  replacementCommitted = true;
   return true;
 }
 
@@ -968,6 +1036,47 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
     LOG_ERR("SCT", "startBuild called while a build is already active");
     return false;
   }
+
+  const bool previousCacheCompatible = pageCount > 0 && baseLayoutSignature_ == readerRenderSpecSignature(spec);
+  const uint16_t previousPageCount = pageCount;
+  const uint16_t previousBuiltPageCount = builtPageCount_;
+  const uint32_t previousProtectedImageUnits = protectedImageUnits_;
+  const bool previousBuildComplete = buildComplete_;
+  const uint32_t previousBaseLayoutSignature = baseLayoutSignature_;
+  const bool previousPublisherFontsEnabled = publisherFontsEnabled_;
+  const uint32_t previousPublisherFontFaces = publisherFontFaces_;
+  const uint32_t previousPublisherFaceSignature = publisherFaceSignature_;
+  const uint32_t previousPublisherLoadedFaces = publisherLoadedFaces_;
+  bool buildSetupTransferred = false;
+  const auto restorePrevious = [this, previousCacheCompatible, previousPageCount, previousBuiltPageCount,
+                                previousProtectedImageUnits, previousBuildComplete, previousBaseLayoutSignature,
+                                previousPublisherFontsEnabled, previousPublisherFontFaces,
+                                previousPublisherFaceSignature, previousPublisherLoadedFaces] {
+    baseLayoutSignature_ = previousBaseLayoutSignature;
+    publisherFontsEnabled_ = previousPublisherFontsEnabled;
+    publisherFontFaces_ = previousPublisherFontFaces;
+    publisherFaceSignature_ = previousPublisherFaceSignature;
+    publisherLoadedFaces_ = previousPublisherLoadedFaces;
+    if (previousCacheCompatible) {
+      pageCount = previousPageCount;
+      builtPageCount_ = previousBuiltPageCount;
+      protectedImageUnits_ = previousProtectedImageUnits;
+      buildComplete_ = previousBuildComplete;
+    } else {
+      pageCount = 0;
+      builtPageCount_ = 0;
+      protectedImageUnits_ = 0;
+      buildComplete_ = false;
+      partial_ = false;
+      partialPageCount_ = 0;
+      partialProtectedImageUnits_ = 0;
+      partialBytesConsumed_ = 0;
+      partialTotalBytes_ = 0;
+    }
+  };
+  const ScopedCleanup restoreSetup{[&buildSetupTransferred, &restorePrevious] {
+    if (!buildSetupTransferred) restorePrevious();
+  }};
 
   // Reclaim rebuildable font data before CSS and layout allocate their
   // working buffers. Font objects remain registered and reload on demand.
@@ -1015,7 +1124,6 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
     Storage.mkdir(htmlDir.c_str());
 
     bool streamed = false;
-    uint32_t fileSize = 0;
     for (int attempt = 0; attempt < 3 && !streamed; attempt++) {
       if (attempt > 0) {
         LOG_DBG("SCT", "Retrying stream (attempt %d)...", attempt + 1);
@@ -1032,8 +1140,10 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
       const size_t htmlStreamChunkSize = sectionHtmlStreamChunkSize(buildOptions.isPreview());
       prepareSectionZipInflate(renderer, fontId);
       streamed = epub->readItemContentsToStream(localPath, tmpHtml, htmlStreamChunkSize);
-      fileSize = tmpHtml.size();
-      tmpHtml.close();
+      const bool synced = !streamed || tmpHtml.sync();
+      const bool closed = tmpHtml.close();
+      streamed = streamed && synced && closed;
+      if (!synced || !closed) LOG_ERR("SCT", "Failed to sync or close streamed chapter HTML");
       if (!streamed && Storage.exists(tmpHtmlPath.c_str())) {
         Storage.remove(tmpHtmlPath.c_str());
       }
@@ -1076,6 +1186,16 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
   ctx->htmlPath = htmlPath;
   ctx->tmpHtmlPath = tmpHtmlPath;
   ctx->tmpSectionPath = tmpSectionPath;
+  ctx->previousCacheCompatible = previousCacheCompatible;
+  ctx->previousBuildComplete = previousBuildComplete;
+  ctx->previousPageCount = previousPageCount;
+  ctx->previousBuiltPageCount = previousBuiltPageCount;
+  ctx->previousProtectedImageUnits = previousProtectedImageUnits;
+  ctx->previousBaseLayoutSignature = previousBaseLayoutSignature;
+  ctx->previousPublisherFontsEnabled = previousPublisherFontsEnabled;
+  ctx->previousPublisherFontFaces = previousPublisherFontFaces;
+  ctx->previousPublisherFaceSignature = previousPublisherFaceSignature;
+  ctx->previousPublisherLoadedFaces = previousPublisherLoadedFaces;
   ctx->parsePath = htmlCached ? htmlPath : tmpHtmlPath;
 
   const size_t lastSlash = localPath.find_last_of('/');
@@ -1085,6 +1205,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
   if (embeddedStyle) {
     ctx->cssParser = epub->getCssParser();
     if (ctx->cssParser) {
+      const bool cssCacheExisted = ctx->cssParser->hasCache();
       const auto cssHeapBefore = MemoryBudget::snapshot();
       const bool cssLoaded = ctx->cssParser->loadFromCache();
       const auto cssHeapAfter = MemoryBudget::snapshot();
@@ -1096,8 +1217,18 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
               static_cast<int32_t>(cssHeapAfter.freeHeap) - static_cast<int32_t>(cssHeapBefore.freeHeap),
               cssHeapBefore.maxAllocHeap, cssHeapAfter.maxAllocHeap,
               static_cast<int32_t>(cssHeapAfter.maxAllocHeap) - static_cast<int32_t>(cssHeapBefore.maxAllocHeap));
-      if (!cssLoaded) {
+      if (!cssLoaded && !cssCacheExisted) {
+        // No stylesheet cache to read (e.g. CSS parse failed): lay out unstyled as before.
         LOG_ERR("SCT", "Failed to load CSS from cache");
+      } else if (!cssLoaded) {
+        // A cache that exists but cannot be read is a storage/heap fault; an unstyled
+        // layout would be persisted as styled, so keep the previous section instead.
+        LOG_ERR("SCT", "Could not hydrate CSS cache; preserving the previous section cache");
+        ctx->cssParser->clear();
+        file.close();
+        Storage.remove(tmpSectionPath.c_str());
+        cleanupTempHtml();
+        return false;
       }
     }
   }
@@ -1161,6 +1292,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const SectionBuildOptions
   Hyphenator::setPreferredLanguage(epub->getLanguage());
   ctx->startedMs = buildStartedMs;
   build_ = std::move(ctx);
+  buildSetupTransferred = true;
   build_->parser->setDeferAdvancePrewarm(buildOptions.deferAdvancePrewarm);
   build_->parser->setPublisherFonts(spec.publisherFonts);
   if (!build_->parser->beginParse()) {
@@ -1460,7 +1592,10 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
   }
   [[maybe_unused]] const uint32_t sectionBytes = static_cast<uint32_t>(file.size());
   // Explicit close() required: member variable persists beyond function scope
-  file.close();
+  if (!file.close()) {
+    LOG_ERR("SCT", "Failed to close incremental temporary section cache");
+    return failCommit();
+  }
 
   // Keep the readable cache as a backup until the completed replacement is in
   // place. A reboot after the backup rename recovers it in the constructor.
@@ -1502,12 +1637,11 @@ bool Section::finalizeBuild() {
   if (!build_->reusedHtml && Storage.exists(build_->tmpHtmlPath.c_str())) {
     Storage.remove(build_->tmpHtmlPath.c_str());
   }
+  if (!committed) restoreFailedBuildState(*build_);
   build_.reset();
   if (!committed) {
     // The previous cache was retained/restored by promoteSectionCache(). Keep
     // its in-memory watermark too so this Section remains readable.
-    pageCount = partial_ ? partialPageCount_ : 0;
-    builtPageCount_ = 0;
     return false;
   }
   buildComplete_ = true;
@@ -1523,7 +1657,9 @@ void Section::suspendBuild() {
 
   // Only worth persisting if this build produced pages a pre-existing partial doesn't
   // already cover; otherwise keep the older (bigger) partial and just drop the tmp.
-  const bool worthKeeping = builtPageCount_ > 0 && (!partial_ || builtPageCount_ > partialPageCount_);
+  const bool worthKeeping = !build_->pageCompletionFailed && builtPageCount_ > 0 &&
+                            (partial_ ? builtPageCount_ > partialPageCount_
+                                      : !(build_->previousCacheCompatible && build_->previousBuildComplete));
 
   bool committed = false;
   if (worthKeeping) {
@@ -1554,10 +1690,33 @@ void Section::suspendBuild() {
   if (!build_->reusedHtml && Storage.exists(build_->tmpHtmlPath.c_str())) {
     Storage.remove(build_->tmpHtmlPath.c_str());
   }
+  if (!committed) restoreFailedBuildState(*build_);
   build_.reset();
-  buildComplete_ = false;
-  pageCount = partial_ ? partialPageCount_ : 0;
+}
+
+void Section::restoreFailedBuildState(const BuildContext& context) {
+  baseLayoutSignature_ = context.previousBaseLayoutSignature;
+  publisherFontsEnabled_ = context.previousPublisherFontsEnabled;
+  publisherFontFaces_ = context.previousPublisherFontFaces;
+  publisherFaceSignature_ = context.previousPublisherFaceSignature;
+  publisherLoadedFaces_ = context.previousPublisherLoadedFaces;
+  if (context.previousCacheCompatible) {
+    pageCount = context.previousPageCount;
+    builtPageCount_ = context.previousBuiltPageCount;
+    protectedImageUnits_ = context.previousProtectedImageUnits;
+    buildComplete_ = context.previousBuildComplete;
+    return;
+  }
+
+  pageCount = 0;
   builtPageCount_ = 0;
+  protectedImageUnits_ = 0;
+  buildComplete_ = false;
+  partial_ = false;
+  partialPageCount_ = 0;
+  partialProtectedImageUnits_ = 0;
+  partialBytesConsumed_ = 0;
+  partialTotalBytes_ = 0;
 }
 
 void Section::abandonBuild() {
@@ -1574,22 +1733,11 @@ void Section::abandonBuild() {
   if (!build_->tmpSectionPath.empty() && Storage.exists(build_->tmpSectionPath.c_str())) {
     Storage.remove(build_->tmpSectionPath.c_str());
   }
-  // A parse error would recur against the same HTML, so drop any partial too -- resuming
-  // from it would just re-enter the failing build every open.
-  if (Storage.exists(filePath.c_str())) {
-    Storage.remove(filePath.c_str());
-  }
   if (!build_->reusedHtml && Storage.exists(build_->tmpHtmlPath.c_str())) {
     Storage.remove(build_->tmpHtmlPath.c_str());
   }
+  restoreFailedBuildState(*build_);
   build_.reset();
-  buildComplete_ = false;
-  partial_ = false;
-  partialPageCount_ = 0;
-  partialProtectedImageUnits_ = 0;
-  protectedImageUnits_ = 0;
-  pageCount = 0;
-  builtPageCount_ = 0;
 }
 
 std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {
@@ -1604,17 +1752,31 @@ std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {
   if (!file) {
     HalFile tmp;
     if (!Storage.openFileForRead("SCT", build_->tmpSectionPath, tmp) || !tmp.seek(pos)) {
+      build_->pageCompletionFailed = true;
+      tmp.close();
       return nullptr;
     }
-    return Page::deserialize(tmp);
+    auto pageData = Page::deserialize(tmp);
+    const bool closed = tmp.close();
+    if (!pageData || !closed) {
+      build_->pageCompletionFailed = true;
+      return nullptr;
+    }
+    return pageData;
   }
 
   const uint32_t writePos = file.position();
   if (!file.seek(pos)) {
+    build_->pageCompletionFailed = true;
     return nullptr;
   }
   auto pageData = Page::deserialize(file);
-  file.seek(writePos);
+  if (!file.seek(writePos)) {
+    LOG_ERR("SCT", "Failed to restore section append position after page read");
+    build_->pageCompletionFailed = true;
+    return nullptr;
+  }
+  if (!pageData) build_->pageCompletionFailed = true;
   return pageData;
 }
 
@@ -1626,6 +1788,7 @@ std::unique_ptr<Page> Section::loadPageAt(const int page) const {
   if (!Storage.openFileForRead("SCT", filePath, f)) {
     return nullptr;
   }
+  const ScopedCleanup closeFile{[&f] { f.close(); }};
 
   if (!f.seek(HEADER_SIZE - sizeof(uint32_t) * 5)) {
     return nullptr;
@@ -1785,28 +1948,22 @@ std::optional<uint16_t> Section::getPageForParagraphIndex(const uint16_t pIndex)
     return std::nullopt;
   }
 
-  uint16_t resultPage = count - 1;
-  for (uint16_t i = 0; i < count; i++) {
-    uint16_t pagePIdx;
-    if (!serialization::tryReadPod(f, pagePIdx)) {
-      return std::nullopt;
-    }
-    if (pagePIdx >= pIndex) {
-      resultPage = i;
-      break;
-    }
-  }
-
-  return resultPage;
+  return findSectionPageAtOrAfter(f, paragraphLutOffset + sizeof(count), count, pIndex);
 }
 
 std::optional<uint16_t> Section::findParagraphDuringBuild(const uint16_t pIndex) const {
   if (build_) {
-    for (size_t i = 0; i < build_->pageIndex.size(); i++) {
-      if (build_->pageIndex[i].paragraphIndex >= pIndex) {
-        return static_cast<uint16_t>(i);
+    size_t first = 0;
+    size_t last = build_->pageIndex.size();
+    while (first < last) {
+      const size_t middle = first + (last - first) / 2;
+      if (build_->pageIndex[middle].paragraphIndex < pIndex) {
+        first = middle + 1;
+      } else {
+        last = middle;
       }
     }
+    if (first < build_->pageIndex.size()) return static_cast<uint16_t>(first);
   }
   return std::nullopt;
 }
@@ -2025,22 +2182,7 @@ std::optional<uint16_t> Section::getPageForListItemIndex(const uint16_t liIndex)
     return std::nullopt;
   }
 
-  if (!f.seek(liLutOffset)) {
-    return std::nullopt;
-  }
-  uint16_t resultPage = count - 1;
-  for (uint16_t i = 0; i < count; i++) {
-    uint16_t pageLiIdx;
-    if (!serialization::tryReadPod(f, pageLiIdx)) {
-      return std::nullopt;
-    }
-    if (pageLiIdx >= liIndex) {
-      resultPage = i;
-      break;
-    }
-  }
-
-  return resultPage;
+  return findSectionPageAtOrAfter(f, liLutOffset, count, liIndex);
 }
 
 std::optional<uint32_t> Section::getVisibleTextOffsetForPage(const uint16_t page) const {
