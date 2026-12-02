@@ -228,6 +228,8 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - Faster first-time EPUB indexing: the book's archive stays open through the metadata and table-of-contents passes, chapter sizes are looked up in a few batched passes, and repeated table-of-contents lookups for the same chapter are skipped. After a layout change, the reader returns to your page sooner.
 - EPUB chapters index faster and book fonts load faster on reopen; an SD read or write error no longer throws away a chapter that was already readable, and a damaged page cache is retried before the chapter is rebuilt.
 - Anti-aliased EPUB text pages draw their gray layers in one pass instead of two, and book-font glyphs load from the SD card in fewer, larger reads.
+- Dictionary lookups of pointed Hebrew or vowelled Arabic words retry without the vowel marks when the exact spelling is missing.
+- A failed SD card firmware update shows its failure code under the message.
 
 ### Fixed
 - Password fields: while typing, the last character stays readable as a whole character, so an accented or non-Latin character no longer shows as a masked symbol plus a stray byte.
@@ -315,6 +317,8 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 - The battery log records a light timeout when the fade has finished instead of when it starts, so lit time is no longer under-counted.
 - The light no longer dips while the Up+Down clock and the sleep screen after it draw; it fades in, holds, and fades out.
 - Library indexing reuses open folder handles instead of reopening each folder, the reader idle timer no longer counts time spent blocked in a long action, the sleep screen appears before plugin events are delivered, and plugin event writes on reader exit use far less memory.
+- Prevent possible crashes when Wi-Fi addresses change (DNS cache cleared safely), when syncing from a book while a chapter is still indexing, and when opening header screens on network tasks.
+- Keep a saved reading position in the first chapter instead of jumping to the start of the text, prefer exact chapter paths over same-named files when following links, and report WebDAV copies that fail to read instead of success.
 
 ### Added
 
@@ -597,3 +601,4 @@ This changelog lists changes made in CrossDink. CrossDink started from CrossInk 
 
 ### Security
 - Plugin catalogs no longer send credentials or secret templates to download or list URLs outside the catalog's configured origin.
+- The web file manager and WebDAV keep settings files (which hold the OPDS password) and 8.3-alias spellings of protected folders out of reach, match hidden folders the way the SD card does, and an aborted upload never removes a protected file's sibling.
