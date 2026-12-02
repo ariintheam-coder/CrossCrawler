@@ -15,6 +15,7 @@
 #include "../../../ScalableFont/ScalableFontSizing.h"
 
 namespace {
+static_assert(ScalableContentMaxPointSize < TextBlock::BACKGROUND_SPACE);
 
 constexpr uint16_t MAX_WORDS_PER_TEXT_BLOCK = 512;
 constexpr size_t MIN_SERIALIZED_BLOCK_STYLE_BYTES = sizeof(CssTextAlign) + sizeof(bool) + 9 * sizeof(int16_t) +
@@ -60,32 +61,6 @@ uint16_t measureBackgroundWidth(const GfxRenderer& renderer, const int fontId, c
   return static_cast<uint16_t>(std::max(0, renderer.getTextAdvanceX(fontId, word, style, 0, characterSpacing)));
 }
 
-bool isWhitespaceOnlyBackgroundToken(const char* word) {
-  if (!word || *word == '\0') {
-    return false;
-  }
-
-  for (size_t i = 0; word[i] != '\0';) {
-    const auto c = static_cast<uint8_t>(word[i]);
-    if (c == ' ' || c == '\r' || c == '\n' || c == '\t') {
-      ++i;
-      continue;
-    }
-    if (c == 0xC2 && word[i + 1] != '\0' && static_cast<uint8_t>(word[i + 1]) == 0xA0) {
-      i += 2;
-      continue;
-    }
-    if (c == 0xE2 && word[i + 1] != '\0' && word[i + 2] != '\0' && static_cast<uint8_t>(word[i + 1]) == 0x80 &&
-        static_cast<uint8_t>(word[i + 2]) == 0xAF) {
-      i += 3;
-      continue;
-    }
-    return false;
-  }
-
-  return true;
-}
-
 bool hasSyntheticIndentPrefix(const char* word, const uint16_t len) {
   return len >= 3 && static_cast<uint8_t>(word[0]) == 0xE2 && static_cast<uint8_t>(word[1]) == 0x80 &&
          static_cast<uint8_t>(word[2]) == 0x83;
@@ -95,7 +70,7 @@ bool hasSyntheticIndentPrefix(const char* word, const uint16_t len) {
 
 size_t TextBlock::arenaSize(const uint16_t wordCount, const bool hasFocus, const bool hasGuideDots,
                             const bool hasWordFlags, const bool hasWordSpaces, const uint16_t textBytes,
-                            const bool hasWordSizes) {
+                            const bool hasWordSizes, const bool hasSourceRanges) {
   // 16-bit arrays first so direct loads stay aligned on RISC-V, then byte arrays, then text.
   size_t size = static_cast<size_t>(wordCount) * (sizeof(uint16_t) + sizeof(int16_t) + sizeof(uint8_t));
   if (hasFocus) {
@@ -110,12 +85,17 @@ size_t TextBlock::arenaSize(const uint16_t wordCount, const bool hasFocus, const
   if (hasWordSpaces) {
     size += wordSpacesBytes(wordCount);
   }
-  return size + textBytes + (hasWordSizes ? wordCount : 0);
+  return size + textBytes + (hasWordSizes ? wordCount : 0) +
+         (hasSourceRanges ? static_cast<size_t>(wordCount) * sizeof(SourceRange) : 0);
 }
 
 void TextBlock::bindArenaPointers() {
   uint8_t* base = arena.get();
   const size_t wc = numWords;
+  if (sourceRangesPresent) {
+    sourceRangesArr = reinterpret_cast<const SourceRange*>(base);
+    base += wc * sizeof(SourceRange);
+  }
   textOffArr = reinterpret_cast<const uint16_t*>(base);
   xposArr = reinterpret_cast<const int16_t*>(base + wc * 2);
   size_t off = wc * 4;
@@ -154,7 +134,7 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
                      const std::vector<uint8_t>& wordFlags, const std::vector<bool>& wordHasSpaceBefore,
                      const BlockStyle& blockStyle, std::vector<std::string> rubyTexts, const int8_t characterSpacing,
                      const std::vector<uint8_t>& wordSizes, const char* initialLetter,
-                     const std::vector<uint32_t>& fontFamilies)
+                     const std::vector<uint32_t>& fontFamilies, const std::vector<SourceRange>& sourceRanges)
     : blockStyle(blockStyle), characterSpacing(characterSpacing), rubyTexts(std::move(rubyTexts)) {
   // A ruby-less line needs no per-word ruby vector. ParsedText passes one for
   // every extracted line once a book contains any ruby, so free all-empty
@@ -173,6 +153,18 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
       return;
     }
     std::copy(fontFamilies.begin(), fontFamilies.end(), wordFamilies.get());
+  }
+  sourceRangesPresent = !sourceRanges.empty();
+  if (sourceRangesPresent && sourceRanges.size() != words.size()) {
+    LOG_ERR("TXB", "Invalid source coordinate count");
+    isValid = false;
+    return;
+  }
+  if (!std::all_of(sourceRanges.begin(), sourceRanges.end(),
+                   [](const SourceRange& range) { return range.wellFormed(); })) {
+    LOG_ERR("TXB", "Invalid source coordinates");
+    isValid = false;
+    return;
   }
   wordSizesPresent = !wordSizes.empty();
   if (wordSizesPresent && wordSizes.size() != words.size()) {
@@ -229,7 +221,7 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
   textBytes = static_cast<uint16_t>(totalText);
 
   const size_t size = arenaSize(numWords, focusPresent, guideDotsPresent, wordFlagsPresent, wordSpacesPresent,
-                                textBytes, wordSizesPresent);
+                                textBytes, wordSizesPresent, sourceRangesPresent);
   arena = makeUniqueNoThrow<uint8_t[]>(size);
   if (!arena) {
     LOG_ERR("TXB", "OOM: arena %" PRIu32 " bytes", static_cast<uint32_t>(size));
@@ -243,6 +235,11 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
     return;
   }
   bindArenaPointers();
+  if (sourceRangesPresent) {
+    // Runtime-sized metadata shares the existing arena: eight bytes per word,
+    // without another allocation for every rendered line.
+    memcpy(const_cast<SourceRange*>(sourceRangesArr), sourceRanges.data(), numWords * sizeof(SourceRange));
+  }
   if (wordSizesPresent) memcpy(const_cast<uint8_t*>(wordSizesArr), wordSizes.data(), numWords);
 
   auto* textOff = const_cast<uint16_t*>(textOffArr);
@@ -359,34 +356,56 @@ void TextBlock::render(const GfxRenderer& renderer, int fontId, const int x, con
     const auto baseDir =
         static_cast<BidiUtils::BidiBaseDir>(BidiUtils::detectParagraphLevel(word, blockStyle.isRtl ? 1 : 0));
 
-    if ((wordFlags(i) & WORD_FLAG_BACKGROUND_BLACK) != 0 && isWhitespaceOnlyBackgroundToken(word)) {
-      const uint16_t backgroundWidth = measureBackgroundWidth(renderer, fontId, word, currentStyle, characterSpacing);
+    const auto boldStyle = static_cast<EpdFontFamily::Style>(currentStyle | EpdFontFamily::BOLD);
+    char boldBuf[40];
+    const size_t boldLen =
+        std::min<size_t>({static_cast<size_t>(boundary), static_cast<size_t>(wordLen), sizeof(boldBuf) - 1});
+    if (boldLen) {
+      memcpy(boldBuf, word, boldLen);
+      boldBuf[boldLen] = '\0';
+    }
+    const bool blackBackground = (wordFlags(i) & WORD_FLAG_BACKGROUND_BLACK) != 0;
+    const int wordY = y + baselineOffset(i, ascender, baseline);
+    if (!scanning && blackBackground && renderer.getRenderMode() == GfxRenderer::BW) {
+      const int start = wordX;
+      const bool rtl = baseDir == BidiUtils::BidiBaseDir::RTL;
+      const int advance =
+          boldLen ? focusRunOffset(i) + renderer.getTextAdvanceX(fontId, rtl ? boldBuf : word + boldLen,
+                                                                 rtl ? boldStyle : currentStyle, 0, characterSpacing)
+                  : measureBackgroundWidth(renderer, fontId, word, currentStyle, characterSpacing);
+      int end = start + advance;
+      // Cover a collapsed or justified space only when the source space itself was painted.
+      if (i + 1 < numWords && wordBackgroundSpace(i + 1) && (wordFlags(i + 1) & WORD_FLAG_BACKGROUND_BLACK)) {
+        const int nextX = x + wordXpos(i + 1);
+        if (nextX >= start) end = std::max(end, nextX);
+      }
+      if (i && wordBackgroundSpace(i) && (wordFlags(i - 1) & WORD_FLAG_BACKGROUND_BLACK)) {
+        const int prevX = x + wordXpos(i - 1);
+        if (prevX > start) end = std::max(end, prevX);
+      }
+      const int backgroundWidth = end - start;
       if (backgroundWidth > 0) {
-        renderer.fillRect(wordX, y, backgroundWidth, renderer.getFontAscenderSize(fontId), true);
+        renderer.fillRect(start, wordY, backgroundWidth, renderer.getLineHeight(fontId), foregroundBlack);
       }
     }
 
-    const int wordY = y + baselineOffset(i, ascender, baseline);
+    if (wordHidden(i) && !scanning) continue;
+    // A monochrome publisher background needs contrasting, solid glyphs; gray passes leave it alone.
+    const bool paintGlyphs = !blackBackground || scanning || renderer.getRenderMode() == GfxRenderer::BW;
+    const bool textBlack = blackBackground ? !foregroundBlack : foregroundBlack;
 
-    if (boundary > 0) {
-      const auto boldStyle = static_cast<EpdFontFamily::Style>(currentStyle | EpdFontFamily::BOLD);
-      char boldBuf[40];
-      const size_t boldLen =
-          std::min<size_t>({static_cast<size_t>(boundary), static_cast<size_t>(wordLen), sizeof(boldBuf) - 1});
-      memcpy(boldBuf, word, boldLen);
-      boldBuf[boldLen] = '\0';
+    if (paintGlyphs && boldLen > 0) {
       const int secondRunX = wordX + focusRunOffset(i);
       if (baseDir == BidiUtils::BidiBaseDir::RTL) {
-        renderer.drawText(fontId, wordX, wordY, word + boldLen, foregroundBlack, currentStyle, baseDir,
-                          characterSpacing);
-        renderer.drawText(fontId, secondRunX, wordY, boldBuf, foregroundBlack, boldStyle, baseDir, characterSpacing);
+        renderer.drawText(fontId, wordX, wordY, word + boldLen, textBlack, currentStyle, baseDir, characterSpacing);
+        renderer.drawText(fontId, secondRunX, wordY, boldBuf, textBlack, boldStyle, baseDir, characterSpacing);
       } else {
-        renderer.drawText(fontId, wordX, wordY, boldBuf, foregroundBlack, boldStyle, baseDir, characterSpacing);
-        renderer.drawText(fontId, secondRunX, wordY, word + boldLen, foregroundBlack, currentStyle, baseDir,
+        renderer.drawText(fontId, wordX, wordY, boldBuf, textBlack, boldStyle, baseDir, characterSpacing);
+        renderer.drawText(fontId, secondRunX, wordY, word + boldLen, textBlack, currentStyle, baseDir,
                           characterSpacing);
       }
-    } else {
-      renderer.drawText(fontId, wordX, wordY, word, foregroundBlack, currentStyle, baseDir, characterSpacing);
+    } else if (paintGlyphs) {
+      renderer.drawText(fontId, wordX, wordY, word, textBlack, currentStyle, baseDir, characterSpacing);
     }
 
     if (i < rubyTexts.size() && !rubyTexts[i].empty() && (currentStyle & EpdFontFamily::RUBY_CONTINUE) == 0) {
@@ -408,9 +427,10 @@ void TextBlock::render(const GfxRenderer& renderer, int fontId, const int x, con
                         baseDir, characterSpacing);
     }
 
+    if (!paintGlyphs) continue;
     const uint16_t dotOffset = guideDotXOffset(i);
     if (dotOffset > 0) {
-      renderer.drawText(fontId, wordX + dotOffset, wordY, "\xc2\xb7", foregroundBlack, EpdFontFamily::REGULAR, baseDir,
+      renderer.drawText(fontId, wordX + dotOffset, wordY, "\xc2\xb7", textBlack, EpdFontFamily::REGULAR, baseDir,
                         characterSpacing);
     }
 
@@ -442,7 +462,7 @@ void TextBlock::render(const GfxRenderer& renderer, int fontId, const int x, con
         }
       }
 
-      renderer.drawLine(startX, underlineY, underlineEndX, underlineY, 3, foregroundBlack);
+      renderer.drawLine(startX, underlineY, underlineEndX, underlineY, 3, textBlack);
     }
 
     if ((currentStyle & EpdFontFamily::STRIKETHROUGH) != 0) {
@@ -483,7 +503,7 @@ void TextBlock::render(const GfxRenderer& renderer, int fontId, const int x, con
         }
       }
 
-      renderer.drawLine(startX, strikeY, strikeEndX, strikeY, 3, foregroundBlack);
+      renderer.drawLine(startX, strikeY, strikeEndX, strikeY, 3, textBlack);
     }
   }
 }
@@ -501,13 +521,14 @@ bool TextBlock::serialize(HalFile& file) const {
       !serialization::tryWritePod(file, static_cast<uint8_t>(wordSpacesPresent ? 1 : 0)) ||
       !serialization::tryWritePod(file, characterSpacing) ||
       !serialization::tryWritePod(file, static_cast<uint8_t>(wordSizesPresent)) ||
+      !serialization::tryWritePod(file, static_cast<uint8_t>(sourceRangesPresent)) ||
       !serialization::tryWritePod(file, initialLetterBytes) || !serialization::tryWritePod(file, textBytes)) {
     LOG_ERR("TXB", "Serialization failed: could not write block header");
     return false;
   }
   if (numWords > 0) {
     const size_t size = arenaSize(numWords, focusPresent, guideDotsPresent, wordFlagsPresent, wordSpacesPresent,
-                                  textBytes, wordSizesPresent);
+                                  textBytes, wordSizesPresent, sourceRangesPresent);
     if (file.write(arena.get(), size) != static_cast<int>(size)) {
       LOG_ERR("TXB", "Serialization failed: arena write (%" PRIu32 " bytes)", static_cast<uint32_t>(size));
       return false;
@@ -556,13 +577,14 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   uint8_t hasWordSpaces = 0;
   int8_t characterSpacing = 0;
   uint8_t hasWordSizes = 0;
+  uint8_t hasSourceRanges = 0;
   uint8_t initialLetterBytes = 0;
   uint16_t textBytes = 0;
   if (!serialization::tryReadPod(file, wc) || !serialization::tryReadPod(file, hasFocus) ||
       !serialization::tryReadPod(file, hasGuideDots) || !serialization::tryReadPod(file, hasWordFlags) ||
       !serialization::tryReadPod(file, hasWordSpaces) || !serialization::tryReadPod(file, characterSpacing) ||
-      !serialization::tryReadPod(file, hasWordSizes) || !serialization::tryReadPod(file, initialLetterBytes) ||
-      !serialization::tryReadPod(file, textBytes)) {
+      !serialization::tryReadPod(file, hasWordSizes) || !serialization::tryReadPod(file, hasSourceRanges) ||
+      !serialization::tryReadPod(file, initialLetterBytes) || !serialization::tryReadPod(file, textBytes)) {
     LOG_ERR("TXB", "Deserialization failed: could not read block header");
     return nullptr;
   }
@@ -571,7 +593,8 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
     LOG_ERR("TXB", "Deserialization failed: word count %u exceeds maximum", wc);
     return nullptr;
   }
-  if (hasFocus > 1 || hasGuideDots > 1 || hasWordFlags > 1 || hasWordSpaces > 1 || hasWordSizes > 1) {
+  if (hasFocus > 1 || hasGuideDots > 1 || hasWordFlags > 1 || hasWordSpaces > 1 || hasWordSizes > 1 ||
+      hasSourceRanges > 1) {
     LOG_ERR("TXB", "Deserialization failed: invalid metadata flags");
     return nullptr;
   }
@@ -594,11 +617,13 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   block->wordSpacesPresent = hasWordSpaces != 0;
   block->characterSpacing = characterSpacing;
   block->wordSizesPresent = hasWordSizes != 0;
+  block->sourceRangesPresent = hasSourceRanges != 0;
   block->initialLetterBytes = initialLetterBytes;
 
   if (wc > 0) {
-    const size_t size = arenaSize(wc, block->focusPresent, block->guideDotsPresent, block->wordFlagsPresent,
-                                  block->wordSpacesPresent, textBytes, block->wordSizesPresent);
+    const size_t size =
+        arenaSize(wc, block->focusPresent, block->guideDotsPresent, block->wordFlagsPresent, block->wordSpacesPresent,
+                  textBytes, block->wordSizesPresent, block->sourceRangesPresent);
     const int remaining = file.available();
     if (remaining < 0 || static_cast<size_t>(remaining) < size) {
       LOG_ERR("TXB", "Deserialization failed: truncated arena (%" PRIu32 " bytes needed, %d available)",
@@ -616,6 +641,15 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
     }
     block->bindArenaPointers();
 
+    if (block->sourceRangesPresent) {
+      for (uint16_t i = 0; i < wc; ++i) {
+        const auto range = block->wordSourceRange(i);
+        if (!range.wellFormed()) {
+          LOG_ERR("TXB", "Invalid cached source range");
+          return nullptr;
+        }
+      }
+    }
     if (block->wordSizesPresent)
       for (uint16_t i = 0; i < wc; ++i) {
         const auto size = block->wordFontSize(i);

@@ -91,8 +91,8 @@ constexpr size_t MAX_SELECTOR_LENGTH = 256;
 constexpr size_t CSS_LENGTH_FIELD_COUNT = 12;
 constexpr size_t CSS_LENGTH_BYTES = sizeof(float) + sizeof(uint8_t);
 constexpr size_t CSS_FIXED_STYLE_BYTES = 5 * sizeof(uint8_t) + (CSS_LENGTH_FIELD_COUNT * CSS_LENGTH_BYTES) +
-                                         4 * sizeof(uint8_t) + 19 * sizeof(uint8_t) + 2 * sizeof(uint32_t);
-static_assert(CSS_FIXED_STYLE_BYTES == 96,
+                                         4 * sizeof(uint8_t) + 20 * sizeof(uint8_t) + 2 * sizeof(uint32_t);
+static_assert(CSS_FIXED_STYLE_BYTES == 97,
               "CssStyle cache payload changed; update read/writeCssStylePayload and bump CSS_CACHE_VERSION");
 
 // Check if character is CSS whitespace
@@ -106,11 +106,10 @@ constexpr std::string_view trimCssWhitespace(std::string_view s) {
 
 constexpr char asciiToLower(const char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
 
-// Case-insensitive equality on ASCII. lowercaseKeyword MUST already be
-// lowercase; CSS keywords are ASCII by spec so byte-wise tolower is safe.
-constexpr bool iequalsAscii(std::string_view value, std::string_view lowercaseKeyword) {
-  return std::equal(value.begin(), value.end(), lowercaseKeyword.begin(), lowercaseKeyword.end(),
-                    [](char a, char b) { return asciiToLower(a) == b; });
+// Both selector operands may come directly from the book and retain uppercase letters.
+constexpr bool iequalsAscii(std::string_view left, std::string_view right) {
+  return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                    [](char a, char b) { return asciiToLower(a) == asciiToLower(b); });
 }
 
 // Walk s and invoke fn(token) for each non-empty run between delimiters.
@@ -251,6 +250,23 @@ bool tryInterpretCssPageBreak(std::string_view value, bool& out) {
   return false;
 }
 
+// Only retain presence, not the URL or decoded image: hr uses the normal line fallback.
+bool hasBackgroundImageUrl(std::string_view value) {
+  for (size_t i = 0; i + 4 < value.size(); ++i) {
+    if (i > 0 && !isCssWhitespace(value[i - 1]) && value[i - 1] != ',') continue;
+    if (!iequalsAscii(value.substr(i, 4), "url(")) continue;
+    const auto end = value.find(')', i + 4);
+    if (end == std::string_view::npos) return false;
+    auto url = trimCssWhitespace(value.substr(i + 4, end - i - 4));
+    if (url.size() >= 2 && ((url.front() == '\'' && url.back() == '\'') || (url.front() == '"' && url.back() == '"'))) {
+      url = trimCssWhitespace(url.substr(1, url.size() - 2));
+    }
+    if (!url.empty()) return true;
+    i = end;
+  }
+  return false;
+}
+
 bool tryInterpretBackgroundBlack(std::string_view value, bool& out) {
   value = stripTrailingImportant(value);
   value = trimCssWhitespace(value);
@@ -326,11 +342,7 @@ size_t CssParser::SvHash::operator()(CompositeKey k) const noexcept {
 }
 
 bool CssParser::SvEqual::operator()(std::string_view a, std::string_view b) const noexcept {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i) {
-    if (asciiToLower(a[i]) != asciiToLower(b[i])) return false;
-  }
-  return true;
+  return iequalsAscii(a, b);
 }
 
 bool CssParser::SvEqual::operator()(const std::string& a, std::string_view b) const noexcept {
@@ -793,9 +805,28 @@ void CssParser::parseDeclarationIntoStyle(std::string_view decl, CssStyle& style
     const std::string_view displayValue = stripTrailingImportant(value);
     style.display = iequalsAscii(displayValue, "none")     ? CssDisplay::None
                     : iequalsAscii(displayValue, "inline") ? CssDisplay::Inline
-                                                           : CssDisplay::Block;
+                    : iequalsAscii(displayValue, "block")  ? CssDisplay::Block
+                                                           : CssDisplay::Other;
     style.defined.display = 1;
+  } else if (iequalsAscii(name, "visibility")) {
+    const auto visibility = stripTrailingImportant(value);
+    if (iequalsAscii(visibility, "hidden") || iequalsAscii(visibility, "visible")) {
+      style.visibilityHidden = iequalsAscii(visibility, "hidden");
+      style.defined.visibility = 1;
+    }
+  } else if (iequalsAscii(name, "background-image")) {
+    const auto image = trimCssWhitespace(stripTrailingImportant(value));
+    const bool hasImage = hasBackgroundImageUrl(image);
+    if (hasImage || iequalsAscii(image, "none")) {
+      style.backgroundImage = hasImage;
+      style.defined.backgroundImage = 1;
+    }
   } else if (iequalsAscii(name, "background") || iequalsAscii(name, "background-color")) {
+    if (iequalsAscii(name, "background")) {
+      // The shorthand also resets any earlier background-image.
+      style.backgroundImage = hasBackgroundImageUrl(value);
+      style.defined.backgroundImage = 1;
+    }
     const auto color = trimCssWhitespace(stripTrailingImportant(value));
     if (iequalsAscii(color, "gray") || iequalsAscii(color, "grey") || iequalsAscii(color, "lightgray") ||
         iequalsAscii(color, "lightgrey") || iequalsAscii(color, "silver") ||
@@ -1453,7 +1484,7 @@ bool CssParser::writeCssStylePayload(FsFile& file, const CssStyle& style) {
       !writeLength(style.paddingLeft) || !writeLength(style.paddingRight) || !writeLength(style.imageHeight) ||
       !writeLength(style.imageWidth) || !writeLength(style.fontSize) ||
       !writeByte(static_cast<uint8_t>(style.display)) ||
-      !writeByte(static_cast<uint8_t>(style.backgroundBlack ? 1 : 0)) ||
+      !writeByte((style.backgroundBlack ? 1 : 0) | (style.visibilityHidden ? 2 : 0)) ||
       !writeByte(static_cast<uint8_t>(style.verticalAlign)) || !writeByte(static_cast<uint8_t>(style.direction)) ||
       !writeByte(static_cast<uint8_t>(style.pageBreakBefore ? 1 : 0)) ||
       !writeByte(static_cast<uint8_t>(style.pageBreakAfter ? 1 : 0)) ||
@@ -1466,7 +1497,9 @@ bool CssParser::writeCssStylePayload(FsFile& file, const CssStyle& style) {
   for (const auto& side : style.borders) {
     if (!writeByte(side.width) || !writeByte(static_cast<uint8_t>(side.style))) return false;
   }
-  if (!writeByte(style.shaded) || !writeByte(style.floatLeft) || !writeByte(style.initialLetter)) return false;
+  if (!writeByte(style.shaded) || !writeByte(style.floatLeft) || !writeByte(style.initialLetter) ||
+      !writeByte(style.backgroundImage))
+    return false;
   uint32_t definedBits = 0;
   if (style.defined.textAlign) definedBits |= 1 << 0;
   if (style.defined.fontStyle) definedBits |= 1 << 1;
@@ -1498,6 +1531,8 @@ bool CssParser::writeCssStylePayload(FsFile& file, const CssStyle& style) {
   if (style.defined.floatLeft) definedBits |= 1u << 27;
   if (style.defined.initialLetter) definedBits |= 1u << 28;
   if (style.defined.fontFamily) definedBits |= 1u << 29;
+  if (style.defined.backgroundImage) definedBits |= 1u << 30;
+  if (style.defined.visibility) definedBits |= 1u << 31;
   return writeBytes(&definedBits, sizeof(definedBits)) && writeBytes(&style.fontFamily, sizeof(style.fontFamily));
 }
 
@@ -1532,7 +1567,9 @@ bool CssParser::readCssStylePayload(FsFile& file, CssStyle& style) {
   style.display = static_cast<CssDisplay>(displayVal);
   uint8_t backgroundBlackVal = 0;
   if (file.read(&backgroundBlackVal, 1) != 1) return false;
-  style.backgroundBlack = backgroundBlackVal != 0;
+  if (backgroundBlackVal > 3) return false;
+  style.backgroundBlack = (backgroundBlackVal & 1) != 0;
+  style.visibilityHidden = (backgroundBlackVal & 2) != 0;
   uint8_t verticalAlignVal = 0;
   if (file.read(&verticalAlignVal, 1) != 1) return false;
   style.verticalAlign = static_cast<CssVerticalAlign>(verticalAlignVal);
@@ -1570,6 +1607,9 @@ bool CssParser::readCssStylePayload(FsFile& file, CssStyle& style) {
     return false;
   style.shaded = shaded;
   style.floatLeft = floated;
+  uint8_t backgroundImage = 0;
+  if (file.read(&backgroundImage, 1) != 1 || backgroundImage > 1) return false;
+  style.backgroundImage = backgroundImage != 0;
   uint32_t definedBits = 0;
   if (file.read(&definedBits, sizeof(definedBits)) != sizeof(definedBits)) return false;
   style.defined.textAlign = (definedBits & 1 << 0) != 0;
@@ -1602,6 +1642,8 @@ bool CssParser::readCssStylePayload(FsFile& file, CssStyle& style) {
   style.defined.floatLeft = (definedBits & 1u << 27) != 0;
   style.defined.initialLetter = (definedBits & 1u << 28) != 0;
   style.defined.fontFamily = (definedBits & 1u << 29) != 0;
+  style.defined.visibility = (definedBits & (1u << 31)) != 0;
+  style.defined.backgroundImage = (definedBits & 1u << 30) != 0;
   if (file.read(&style.fontFamily, sizeof(style.fontFamily)) != sizeof(style.fontFamily)) return false;
   if (style.hasFontSize() && (!std::isfinite(style.fontSize.value) || style.fontSize.value <= 0 ||
                               static_cast<uint8_t>(style.fontSize.unit) > static_cast<uint8_t>(CssUnit::Percent)))

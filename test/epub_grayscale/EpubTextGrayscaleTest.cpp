@@ -124,6 +124,51 @@ TEST(EpubTextGrayscaleTest, CharacterSpacingMeasuresAndDrawsTheSameGlyphPosition
   }
 }
 
+TEST(EpubTextGrayscaleTest, RedactionUsesWordAdvanceAndPaintsNoLetters) {
+  fakeheap::reset(true);
+  RasterFont fixture(12);
+  HalDisplay display(800, 480);
+  GfxRenderer renderer(display);
+  renderer.begin();
+  renderer.insertFont(1, EpdFontFamily(&fixture.font));
+  renderer.setOrientation(GfxRenderer::LandscapeCounterClockwise);
+  const auto black = TextBlock::WORD_FLAG_BACKGROUND_BLACK;
+  TextBlock line(
+      {"AB", "C", "D"}, {0, 32, 90}, {EpdFontFamily::UNDERLINE, EpdFontFamily::REGULAR, EpdFontFamily::REGULAR}, {}, {},
+      {}, {black, black, 0}, {}, {}, {}, 0,
+      {TextBlock::packWordSize(0, true), TextBlock::packWordSize(0, true, true), TextBlock::packWordSize(0, true)});
+  ASSERT_TRUE(line.valid());
+  renderer.clearScreen();
+  line.render(renderer, 1, 20, 20);
+  const auto actual = display.bw;
+  renderer.clearScreen();
+  renderer.fillRect(20, 20, 32 + renderer.getTextAdvanceX(1, "C", EpdFontFamily::REGULAR), renderer.getLineHeight(1),
+                    true);
+  EXPECT_EQ(actual, display.bw);
+}
+
+TEST(EpubTextGrayscaleTest, BlackBackgroundCoversFocusedGlyphsAndDescenders) {
+  fakeheap::reset(true);
+  RasterFont regular(12), bold(18);
+  HalDisplay display(800, 480);
+  GfxRenderer renderer(display);
+  renderer.begin();
+  renderer.insertFont(1, EpdFontFamily(&regular.font, &bold.font));
+  renderer.setOrientation(GfxRenderer::LandscapeCounterClockwise);
+  const int split = renderer.getTextAdvanceX(1, "g", EpdFontFamily::BOLD, 'y');
+  TextBlock line({"gyp"}, {0}, {EpdFontFamily::REGULAR}, {1}, {static_cast<uint16_t>(split)}, {},
+                 {TextBlock::WORD_FLAG_BACKGROUND_BLACK}, {}, {});
+  renderer.clearScreen();
+  line.render(renderer, 1, 20, 20);
+  const auto actual = display.bw;
+  renderer.clearScreen();
+  renderer.fillRect(20, 20, split + renderer.getTextAdvanceX(1, "yp", EpdFontFamily::REGULAR),
+                    renderer.getLineHeight(1), true);
+  renderer.drawText(1, 20, 20, "g", false, EpdFontFamily::BOLD);
+  renderer.drawText(1, 20 + split, 20, "yp", false, EpdFontFamily::REGULAR);
+  EXPECT_EQ(actual, display.bw);
+}
+
 TEST(EpubTextGrayscaleTest, RealTextRasterMatchesFullAndStripTargets) {
   for (bool sd : {false, true})
     for (int size : {12, 20})
@@ -162,12 +207,14 @@ TEST(EpubTextGrayscaleTest, RealTextRasterMatchesFullAndStripTargets) {
                                                   : feature == 2 ? EpdFontFamily::SUP
                                                   : feature == 3 ? EpdFontFamily::SUB
                                                                  : 0));
-          TextBlock line(words, offsets, variants,
-                         feature == 1 ? std::vector<uint8_t>(words.size(), 1) : std::vector<uint8_t>{},
-                         feature == 1 ? std::vector<uint16_t>(words.size(), 12) : std::vector<uint16_t>{},
-                         std::vector<uint16_t>(words.size(), 6),
-                         std::vector<uint8_t>(words.size(), TextBlock::WORD_FLAG_BACKGROUND_BLACK), {}, blockStyle,
-                         feature == 4 ? std::vector<std::string>(words.size(), "Ab") : std::vector<std::string>{});
+          TextBlock line(
+              words, offsets, variants, feature == 1 ? std::vector<uint8_t>(words.size(), 1) : std::vector<uint8_t>{},
+              feature == 1 ? std::vector<uint16_t>(words.size(), 12) : std::vector<uint16_t>{},
+              std::vector<uint16_t>(words.size(), 6),
+              // Gray passes skip black-background words, so keep plain words in the mix.
+              std::vector<uint8_t>{TextBlock::WORD_FLAG_BACKGROUND_BLACK, 0, TextBlock::WORD_FLAG_BACKGROUND_BLACK, 0,
+                                   TextBlock::WORD_FLAG_BACKGROUND_BLACK, 0, TextBlock::WORD_FLAG_BACKGROUND_BLACK},
+              {}, blockStyle, feature == 4 ? std::vector<std::string>(words.size(), "Ab") : std::vector<std::string>{});
           ASSERT_TRUE(line.valid());
           auto draw = [&] {
             for (int y : {-8, 65, 79, 145, 159, 230, 310, 390, 470}) line.render(renderer, 1, 7, y, true);

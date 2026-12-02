@@ -57,6 +57,7 @@ class ChapterHtmlSlimParser {
   int underlineUntilDepth = INT_MAX;
   int strikethroughUntilDepth = INT_MAX;
   int headingDepth = -1;
+  int headingGroupDepth = -1;
   bool headingOpenerActive = false;
   // buffer for building up words from characters, will auto break if longer than this
   // leave one char at end for null pointer
@@ -64,6 +65,11 @@ class ChapterHtmlSlimParser {
   int partWordBufferIndex = 0;
   uint32_t partWordVisibleOffset = 0;
   uint32_t visibleTextOffset = 0;
+  uint32_t sourceTextOffset = 0;
+  uint32_t partWordSourceOffset = 0;
+  // Allocated only when hidden source text interrupts one pending visible word.
+  std::vector<ParsedText::SourceGap> partWordSourceGaps;
+  void recordPartWordSourceGap(uint32_t length);
   uint32_t partWordReferenceOffset = 0;
   int16_t partWordInlinePadding = 0;
   int16_t pendingInlinePadding = 0;
@@ -72,6 +78,7 @@ class ChapterHtmlSlimParser {
   bool referenceWhitespacePending = false;
   bool trackReferenceCharacters = false;
   int referenceExcludedUntilDepth = INT_MAX;
+  int sourceExcludedUntilDepth = INT_MAX;
   uint16_t currentTextRunBytes = 0;
   bool nextWordContinues = false;  // true when next flushed word attaches to previous (inline element boundary)
   std::unique_ptr<ParsedText> currentTextBlock = nullptr;
@@ -90,7 +97,8 @@ class ChapterHtmlSlimParser {
   uint16_t rootFontScale = 256;
   std::array<int, MAX_BLOCK_STYLE_DEPTH> blockStyleDepths_{};
   int currentTextFontId() const;
-  void applyBlockFontSize(const CssStyle& cssStyle, const char* tag, BlockStyle& style);
+  // Returns true only when a smaller body declaration was normalized.
+  bool applyBlockFontSize(const CssStyle& cssStyle, const char* tag, BlockStyle& style);
   float lineCompression;
   bool extraParagraphSpacing;
   bool forceParagraphIndents;
@@ -155,6 +163,7 @@ class ChapterHtmlSlimParser {
     bool hasUnderline = false, underline = false;
     bool hasStrikethrough = false, strikethrough = false;
     bool hasBackgroundBlack = false, backgroundBlack = false;
+    bool hasVisibility = false, visibilityHidden = false;
     bool hasDirection = false;
     CssTextDirection direction = CssTextDirection::Ltr;
     bool setsParagraphDirection = false;
@@ -180,12 +189,15 @@ class ChapterHtmlSlimParser {
   bool effectiveUnderline = false;
   bool effectiveStrikethrough = false;
   bool effectiveBackgroundBlack = false;
+  bool effectiveHidden = false;
+  bool pendingBackgroundSpace = false;
   bool effectiveDirectionDefined = false;
   CssTextDirection effectiveDirection = CssTextDirection::Ltr;
   bool effectiveSup = false;
   bool effectiveSub = false;
   bool effectiveSmallCaps = false;
   bool effectivePreserveWhitespace = false;
+  bool afterPreservedBreak = false;
   uint8_t effectiveInlineFontSize = 0;
   void applyInlineFontSize(StyleStackEntry& entry, const CssStyle& css, const char* tag);
 
@@ -210,7 +222,7 @@ class ChapterHtmlSlimParser {
     uint8_t length = 0, codepoints = 0, lines = 0;
     bool bold = false, firstLetterPending = false;
     int spanDepth = -1;
-    uint32_t visibleOffset = 0, referenceOffset = 0;
+    uint32_t visibleOffset = 0, referenceOffset = 0, sourceOffset = 0;
     uint32_t fontFamily = 0;
   } dropCap;
   static uint8_t dropCapLines(const CssStyle& style);
@@ -235,6 +247,7 @@ class ChapterHtmlSlimParser {
 
   struct BufferedTable {
     BlockStyle blockStyle;
+    TableColumnLayout::Plan columnPlan;
     std::vector<BufferedTableRow> rows;
     uint16_t maxCols = 0;
     uint16_t totalCells = 0;
@@ -272,6 +285,8 @@ class ChapterHtmlSlimParser {
   bool compactTableFlattened = false;
   bool compactTableUnsupported = false;
   bool compactTableTopSpacingApplied = false;
+  bool compactTableParagraphFallback = false;
+  int compactTableFallbackBottomSpacing = 0;
   uint8_t compactFragmentColumnCount = 0;
   uint16_t compactFragmentHeight = 1;
   uint32_t compactFragmentVisibleOffset = 0;
@@ -303,9 +318,12 @@ class ChapterHtmlSlimParser {
   int wordsExtractedInBlock = 0;
 
   struct PendingPublisherPageMarker {
-    int wordIndex = 0;
+    uint32_t wordIndex = 0;
     char label[16] = {};
+    std::string anchor;
   };
+  // Markers can refer to the first word of the next paragraph.
+  uint32_t wordsLaidOut = 0;
   std::vector<PendingPublisherPageMarker> pendingPublisherPageMarkers;
 
   void updateEffectiveInlineStyle();
@@ -316,8 +334,8 @@ class ChapterHtmlSlimParser {
   bool startNewPage(const char* reason);
   void startNewTextBlock(const BlockStyle& blockStyle);
   void flushPendingAnchor();
-  void addPendingPublisherPageMarker(const char* label);
-  void attachPendingPublisherPageMarkers(int yPos);
+  void addPendingPublisherPageMarker(const char* label, const char* anchor);
+  void attachPendingPublisherPageMarkers(int yPos, bool includeLineEnd = true);
   void flushPartWordBuffer();
   void queueInlinePadding(const CssStyle& cssStyle);
   void flushLongTextRunIfNeeded(bool force = false, bool flushLastLine = false);
@@ -327,7 +345,7 @@ class ChapterHtmlSlimParser {
   void markCurrentPageFromCurrentElement();
   void setCurrentPageVisibleOffset(uint32_t offset, uint32_t referenceOffset = UINT32_MAX);
   void completeCurrentPage();
-  void makePages(bool completeBlock = true);
+  void makePages(bool completeBlock = true, bool addParagraphSpacing = true);
   int effectiveLineHeight() const;
   bool isPreviewBuild() const { return !previewAnchor.empty() && previewMaxPages > 0; }
   bool isScanningForPreviewAnchor() const { return isPreviewBuild() && !previewAnchorFound; }
@@ -342,7 +360,7 @@ class ChapterHtmlSlimParser {
   void pushCssAncestor(int depth, const char* tag, std::string_view classAttr, std::string_view idAttr = {});
   void pushBlockFontStyle(const CssStyle& cssStyle);
   static void applyDirectionToEntry(StyleStackEntry& entry, const CssStyle& css);
-  static void applySmallCapsToEntry(StyleStackEntry& entry, const CssStyle& css);
+  static void applyInheritedTextStyle(StyleStackEntry& entry, const CssStyle& css);
   static void applyVerticalAlignToEntry(StyleStackEntry& entry, const CssStyle& css);
   void emitHorizontalRule(const BlockStyle& blockStyle, bool visible);
   void finalizeCurrentTableCell();
@@ -353,9 +371,11 @@ class ChapterHtmlSlimParser {
   void emitStreamingTableRowsAsParagraphs(BufferedTable& table);
   void finishStreamingTable(BufferedTable& table);
   bool flushCompactTableFragment();
-  bool emitCompactTableRow(TableFragmentRow& row, std::vector<std::shared_ptr<TextBlock>>& flatLines,
-                           const std::vector<FootnoteEntry>& footnotes, uint32_t visibleTextOffset,
-                           uint8_t fragmentColumnCount, bool flatten);
+  bool emitCompactTableRow(TableFragmentRow& row, const std::vector<FootnoteEntry>& footnotes,
+                           uint32_t visibleTextOffset, uint8_t fragmentColumnCount, bool flatten);
+  bool emitCompactTableParagraphLine(const std::shared_ptr<TextBlock>& line, uint32_t visibleOffset);
+  bool streamCapturedTableParagraphs();
+  bool startCompactTableParagraphFallback(const BlockStyle& cellStyle);
   void finishCompactTable();
   void fallbackStreamingTableToParagraphs(const char* reason);
   void emitCurrentTableBuffer();

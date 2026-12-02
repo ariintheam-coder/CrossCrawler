@@ -137,6 +137,9 @@ class EpubReaderActivity final : public Activity {
   const char* nextSectionSuffix = "";
   int nextSectionSpine = -1;  // one try per spine, so a cached or failed chapter is not retried
   int currentSpineIndex = 0;
+  // Last chapter checked for being a contents document (-1 = none), and the answer.
+  int navDocSpine = -1;
+  bool navDocIsContents = false;
   int nextPageNumber = 0;
   int activeSectionFontId = 0;
   std::optional<uint16_t> pendingPageJump;
@@ -549,7 +552,6 @@ class EpubReaderActivity final : public Activity {
   bool resolveChapterGroupPageProgress(int& currentPage, int& pageCount, float& chapterProgress,
                                        bool& pageCountEstimated) const;
   bool isTocChapterDestination(int targetSpineIndex, const std::string& anchor) const;
-  bool shouldUseFootnotePreview(int targetSpineIndex, const std::string& anchor) const;
   std::string footnotePreviewCacheSuffix(EpubRenderMode renderMode, const std::string& anchor) const;
   void clearFootnotePreviewState();
   // Larger batches are reserved for non-interactive work such as sleep-page preparation.

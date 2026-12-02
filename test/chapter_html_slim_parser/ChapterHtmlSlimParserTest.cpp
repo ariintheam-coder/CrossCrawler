@@ -1,16 +1,26 @@
-#include <Epub/Page.h>
+#include <Epub/FootnoteEntry.h>
+#include <Epub/PageCountEstimator.h>
+#include <Epub/blocks/ImageBlock.h>
+#include <Epub/blocks/TextBlock.h>
 #include <Epub/converters/ImageDimsProbe.h>
 #include <GfxRenderer.h>
+#include <HalStorage.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <deque>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define class struct
 #define private public
+#include <Epub/Page.h>
+
 #include "Epub/parsers/ChapterHtmlSlimParser.h"
 #undef private
 #undef class
@@ -49,6 +59,61 @@ class ChapterHtmlSlimParserTest : public ::testing::TestWithParam<const char*> {
     parser.inlineStyleBuf_ = inlineStyles.data();
     parser.blockStyleBuf_ = blockStyles.data();
     parser.blockStyleCount_ = 1;
+  }
+
+  struct TableCellInput {
+    const char* text;
+    const char* colSpan;
+    bool header;
+  };
+
+  void appendTableCell(const TableCellInput& cell) {
+    const char* attributes[] = {"colspan", cell.colSpan, nullptr};
+    const char* tag = cell.header ? "th" : "td";
+    ChapterHtmlSlimParser::startElement(&parser, tag, cell.colSpan ? attributes : nullptr);
+    ChapterHtmlSlimParser::characterData(&parser, cell.text, std::strlen(cell.text));
+    ChapterHtmlSlimParser::endElement(&parser, tag);
+  }
+
+  void parseMixedColspanTable(const bool streaming, const bool addRaggedRow = false) {
+    static constexpr const char* longText = "abcdefghij klmnopqrst uvwxyzabcd efghijklmn";
+    static constexpr TableCellInput firstRow[] = {{longText, "2", true},
+                                                  {"v1", nullptr, false},
+                                                  {"v2", nullptr, false},
+                                                  {"v3", nullptr, false},
+                                                  {"v4", nullptr, false}};
+    static constexpr TableCellInput secondRow[] = {{longText, nullptr, true}, {"v1", nullptr, true},
+                                                   {"v2", nullptr, false},    {"v3", nullptr, false},
+                                                   {"v4", nullptr, false},    {"v5", nullptr, false}};
+    static constexpr TableCellInput raggedRow[] = {
+        {"r1", nullptr, false}, {"r2", nullptr, false}, {"r3", nullptr, false}};
+
+    renderer.textAdvancePerChar = 4;
+    ChapterHtmlSlimParser::startElement(&parser, "table", nullptr);
+    ASSERT_NE(parser.currentTableBuffer, nullptr);
+    parser.currentTableBuffer->streaming = streaming;
+    parser.currentTableBuffer->columnPlan.count = 6;
+    parser.currentTableBuffer->columnPlan.ends = {50, 100, 180, 260, 360, 480, 0, 0};
+    auto appendRow = [&](const TableCellInput* cells, const size_t count) {
+      ChapterHtmlSlimParser::startElement(&parser, "tr", nullptr);
+      for (size_t i = 0; i < count; ++i) appendTableCell(cells[i]);
+      ChapterHtmlSlimParser::endElement(&parser, "tr");
+    };
+    appendRow(firstRow, std::size(firstRow));
+    appendRow(secondRow, std::size(secondRow));
+    if (addRaggedRow) appendRow(raggedRow, std::size(raggedRow));
+    ChapterHtmlSlimParser::endElement(&parser, "table");
+  }
+
+  std::vector<const PageTableFragment*> tableFragments() const {
+    std::vector<const PageTableFragment*> fragments;
+    if (!parser.currentPage) return fragments;
+    for (const auto& element : parser.currentPage->elements) {
+      if (element->getTag() == TAG_PageTableFragment) {
+        fragments.push_back(static_cast<const PageTableFragment*>(element.get()));
+      }
+    }
+    return fragments;
   }
 
   void expectChapterFigureLayout(CssTextAlign alignment, uint16_t imageHeight = 6, bool blockDisplay = false) {
@@ -130,6 +195,33 @@ class ChapterHtmlSlimParserTest : public ::testing::TestWithParam<const char*> {
   }
 };
 
+TEST_F(ChapterHtmlSlimParserTest, HeadingGroupSpacesBothTitleLinesTogether) {
+  parser.paragraphAlignment = static_cast<uint8_t>(CssTextAlign::Left);
+  cssParser.rulesBySelector_["hgroup.has-h2"] = CssParser::parseInlineStyle("margin: 4.5em 0; text-align: center");
+  const XML_Char* groupClass[] = {"class", "has-h2", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "hgroup", groupClass);
+  ChapterHtmlSlimParser::startElement(&parser, "h2", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "LI", 2);
+  ChapterHtmlSlimParser::endElement(&parser, "h2");
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().alignment, CssTextAlign::Center);
+  ChapterHtmlSlimParser::characterData(&parser, "Title", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  ChapterHtmlSlimParser::endElement(&parser, "hgroup");
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().alignment, CssTextAlign::Left);
+  ChapterHtmlSlimParser::characterData(&parser, "Body", 4);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  parser.makePages();
+  ASSERT_TRUE(parser.currentPage);
+  ASSERT_EQ(parser.currentPage->elements.size(), 3u);
+  const auto& lines = parser.currentPage->elements;
+  const int margin = renderer.getFontAscenderSize(0) * 4.5f;
+  EXPECT_EQ(lines[0]->yPos, margin);
+  EXPECT_EQ(lines[1]->yPos - lines[0]->yPos, renderer.getLineHeight(0));
+  EXPECT_EQ(lines[2]->yPos - lines[1]->yPos, renderer.getLineHeight(0) + margin);
+}
+
 // Regression cases adapted from yassine-cc's fix for CrossInk #886.
 TEST_F(ChapterHtmlSlimParserTest, NestedQuotationKeepsPrecedingWordOutsideQuote) {
   cssParser.rulesBySelector_[".quote"] = CssParser::parseInlineStyle("margin-left: 3em");
@@ -183,6 +275,59 @@ TEST_F(ChapterHtmlSlimParserTest, NestedHeadingDoesNotAbsorbSingleBufferedWord) 
     ASSERT_EQ(element->getTag(), TAG_PageLine);
     EXPECT_EQ(static_cast<const PageLine&>(*element).getBlock()->wordCount(), 1u);
   }
+}
+
+TEST_F(ChapterHtmlSlimParserTest, UnstyledBlockquoteIndentsEachParagraphOnlyInsideTheQuote) {
+  parser.cssParser = nullptr;
+  const int quoteMargin = renderer.getFontAscenderSize(0);
+  ChapterHtmlSlimParser::startElement(&parser, "blockquote", nullptr);
+  for (int i = 0; i < 2; ++i) {
+    const auto paragraph = parseParagraph("paraNoIndent");
+    EXPECT_EQ(paragraph.leftInset(), quoteMargin);
+    EXPECT_EQ(paragraph.rightInset(), quoteMargin);
+  }
+  ChapterHtmlSlimParser::endElement(&parser, "blockquote");
+  const auto following = parseParagraph("plain");
+  EXPECT_EQ(following.leftInset(), 0);
+  EXPECT_EQ(following.rightInset(), 0);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BlockquotePublisherMarginsOverrideDefaultsPerSide) {
+  cssParser.rulesBySelector_["blockquote"] = CssParser::parseInlineStyle("margin-left: 0");
+  ChapterHtmlSlimParser::startElement(&parser, "blockquote", nullptr);
+  const auto stylesheetOnly = parseParagraph("plain");
+  EXPECT_EQ(stylesheetOnly.leftInset(), 0);
+  EXPECT_EQ(stylesheetOnly.rightInset(), renderer.getFontAscenderSize(0));
+  ChapterHtmlSlimParser::endElement(&parser, "blockquote");
+
+  const XML_Char* attrs[] = {"style", "margin-right: 9px", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "blockquote", attrs);
+  const auto paragraph = parseParagraph("plain");
+  EXPECT_EQ(paragraph.leftInset(), 0);
+  EXPECT_EQ(paragraph.rightInset(), 9);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BlockquoteUsesDefaultMarginsWithoutPublisherSpacing) {
+  cssParser.rulesBySelector_["blockquote"] = CssParser::parseInlineStyle("margin: 0");
+  for (const bool embeddedStyle : {true, false}) {
+    parser.embeddedStyle = embeddedStyle;
+    parser.renderMode = embeddedStyle ? EpubRenderMode::Light : EpubRenderMode::CrossDinkDefault;
+    ChapterHtmlSlimParser::startElement(&parser, "blockquote", nullptr);
+    const auto paragraph = parseParagraph("plain");
+    const int quoteMargin = renderer.getFontAscenderSize(0);
+    EXPECT_EQ(paragraph.leftInset(), quoteMargin);
+    EXPECT_EQ(paragraph.rightInset(), quoteMargin);
+    ChapterHtmlSlimParser::endElement(&parser, "blockquote");
+  }
+}
+
+TEST_F(ChapterHtmlSlimParserTest, NestedBlockquoteDefaultsLeaveRoomForText) {
+  parser.viewportWidth = 64;
+  ChapterHtmlSlimParser::startElement(&parser, "blockquote", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "blockquote", nullptr);
+  const auto paragraph = parseParagraph("plain");
+  EXPECT_EQ(paragraph.leftInset(), 16);
+  EXPECT_EQ(paragraph.rightInset(), 16);
 }
 
 TEST_F(ChapterHtmlSlimParserTest, BlockquoteParagraphsInheritItalicAndRestoreFollowingText) {
@@ -300,6 +445,94 @@ TEST_F(ChapterHtmlSlimParserTest, TableCellBlocksInheritOverrideAndRestoreFontSt
   EXPECT_EQ(parser.inlineStyleCount_, 0u);
   ChapterHtmlSlimParser::endElement(&parser, "tr");
   ChapterHtmlSlimParser::endElement(&parser, "table");
+}
+
+TEST_F(ChapterHtmlSlimParserTest, StreamingRichTableUsesLogicalColumnsForMixedColspans) {
+  parseMixedColspanTable(true);
+
+  const auto fragments = tableFragments();
+  ASSERT_EQ(fragments.size(), 1u);
+  ASSERT_EQ(fragments[0]->columnCount, 6u);
+  ASSERT_EQ(fragments[0]->rows.size(), 2u);
+
+  const auto& mergedHeading = fragments[0]->rows[0].cells;
+  ASSERT_EQ(mergedHeading.size(), 5u);
+  EXPECT_EQ(mergedHeading[0].colSpan, 2u);
+  EXPECT_EQ(mergedHeading[0].rightEdge, 100u);
+  EXPECT_EQ(mergedHeading[1].colSpan, 1u);
+  EXPECT_EQ(mergedHeading[1].rightEdge, 180u);
+
+  const auto& singleColumnHeading = fragments[0]->rows[1].cells;
+  ASSERT_EQ(singleColumnHeading.size(), 6u);
+  EXPECT_EQ(singleColumnHeading[0].colSpan, 1u);
+  EXPECT_EQ(singleColumnHeading[0].rightEdge, 50u);
+  EXPECT_EQ(singleColumnHeading[5].rightEdge, 480u);
+  EXPECT_LT(mergedHeading[0].lines.size(), singleColumnHeading[0].lines.size());
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BufferedRichTableUsesLogicalSpansAndPadsOrdinaryShortRows) {
+  parseMixedColspanTable(false, true);
+
+  const auto fragments = tableFragments();
+  ASSERT_EQ(fragments.size(), 1u);
+  ASSERT_EQ(fragments[0]->columnCount, 6u);
+  ASSERT_EQ(fragments[0]->rows.size(), 3u);
+
+  const auto& mergedHeading = fragments[0]->rows[0].cells;
+  ASSERT_EQ(mergedHeading.size(), 5u);
+  EXPECT_EQ(mergedHeading[0].colSpan, 2u);
+  EXPECT_EQ(mergedHeading[0].rightEdge, 100u);
+  const auto& singleColumnHeading = fragments[0]->rows[1].cells;
+  ASSERT_EQ(singleColumnHeading.size(), 6u);
+  EXPECT_EQ(singleColumnHeading[0].colSpan, 1u);
+  EXPECT_EQ(singleColumnHeading[0].rightEdge, 50u);
+  EXPECT_EQ(singleColumnHeading[5].rightEdge, 480u);
+  EXPECT_LT(mergedHeading[0].lines.size(), singleColumnHeading[0].lines.size());
+
+  const auto& paddedRaggedRow = fragments[0]->rows[2].cells;
+  ASSERT_EQ(paddedRaggedRow.size(), 6u);
+  EXPECT_EQ(paddedRaggedRow[5].colSpan, 1u);
+  EXPECT_TRUE(paddedRaggedRow[5].lines.empty());
+  EXPECT_EQ(paddedRaggedRow[2].rightEdge, 180u);
+  EXPECT_EQ(paddedRaggedRow[3].rightEdge, 260u);
+  EXPECT_EQ(paddedRaggedRow[4].rightEdge, 360u);
+  EXPECT_EQ(paddedRaggedRow[5].rightEdge, 480u);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BuiltInFontCompactTableKeepsExistingPageGeometry) {
+  std::vector<std::unique_ptr<Page>> pages;
+  parser.completePageFn = [&](std::unique_ptr<Page> page, uint16_t, uint16_t, uint32_t, uint32_t) {
+    pages.push_back(std::move(page));
+  };
+  parser.currentCompactTable = std::make_unique<CompactTableLayout>(renderer, 0, 480, 800, 16, 6, BlockStyle{});
+  ASSERT_TRUE(parser.currentCompactTable->valid());
+  parser.compactTableTopSpacingApplied = true;
+  parser.currentPage = std::make_unique<Page>();
+
+  auto makeRow = [](const size_t cellCount, const size_t linesPerCell, const uint16_t height) {
+    TableFragmentRow row;
+    row.height = height;
+    row.cells.resize(cellCount);
+    for (auto& cell : row.cells) cell.lines.resize(linesPerCell);
+    return row;
+  };
+  auto colspanHeading = makeRow(1, 1, 28);
+  colspanHeading.cells[0].colSpan = 8;
+  ASSERT_TRUE(parser.emitCompactTableRow(colspanHeading, {}, 10, 1, false));
+  auto denseDataRow = makeRow(8, 6, 108);
+  ASSERT_TRUE(parser.emitCompactTableRow(denseDataRow, {}, 20, 8, false));
+  auto followingRow = makeRow(8, 1, 28);
+  ASSERT_TRUE(parser.emitCompactTableRow(followingRow, {}, 30, 8, false));
+
+  ASSERT_TRUE(parser.flushCompactTableFragment());
+  parser.completeCurrentPage();
+  ASSERT_EQ(pages.size(), 1u);
+  ASSERT_EQ(pages[0]->elements.size(), 2u);
+  const auto* heading = static_cast<const PageTableFragment*>(pages[0]->elements[0].get());
+  const auto* grid = static_cast<const PageTableFragment*>(pages[0]->elements[1].get());
+  ASSERT_EQ(heading->rows.size(), 1u);
+  EXPECT_EQ(heading->rows[0].cells[0].colSpan, 8u);
+  ASSERT_EQ(grid->rows.size(), 2u);
 }
 
 TEST_F(ChapterHtmlSlimParserTest, InheritsBodyTextIndentAndPreservesExplicitParagraphZero) {
@@ -1286,6 +1519,54 @@ TEST_F(ChapterHtmlSlimParserTest, SuppressedRuleRetainsExplicitSpacing) {
   EXPECT_EQ(parser.currentPageNextY, 21);
 }
 
+TEST_F(ChapterHtmlSlimParserTest, ImageBackedTransitionKeepsVisibleFallback) {
+  // Publisher CSS from Monsters of Ohio, chapter 21 (two thematic breaks).
+  cssParser.rulesBySelector_["hr.transition"] = CssParser::parseInlineStyle(
+      "background: url(../images/asterisks.jpg) no-repeat center; height: 1em; border: none; margin: 1em 0");
+  const XML_Char* attrs[] = {"class", "transition", nullptr};
+  for (int i = 0; i < 2; ++i) {
+    ChapterHtmlSlimParser::startElement(&parser, "hr", attrs);
+    ChapterHtmlSlimParser::endElement(&parser, "hr");
+  }
+  ASSERT_NE(parser.currentPage, nullptr);
+  ASSERT_EQ(parser.currentPage->elements.size(), 2u);
+  for (const auto& element : parser.currentPage->elements) EXPECT_EQ(element->getTag(), TAG_PageHorizontalRule);
+}
+
+TEST(CssBackgroundImageTest, BorderlessFallbackFollowsBackgroundCascade) {
+  auto style = CssParser::parseInlineStyle("border: none; background: url(ornament.jpg) no-repeat center");
+  EXPECT_FALSE(style.suppressesHorizontalRule());
+  style.applyOver(CssParser::parseInlineStyle("background-color: white"));
+  EXPECT_FALSE(style.suppressesHorizontalRule());
+  style.applyOver(CssParser::parseInlineStyle("background-image: none"));
+  EXPECT_TRUE(style.suppressesHorizontalRule());
+  style.applyOver(CssParser::parseInlineStyle("background-image: URL( 'ornament.jpg' ) !important"));
+  EXPECT_FALSE(style.suppressesHorizontalRule());
+  style.applyOver(CssParser::parseInlineStyle("background: white"));
+  EXPECT_TRUE(style.suppressesHorizontalRule());
+  EXPECT_FALSE(
+      CssParser::parseInlineStyle("border: none; background-image: url(ornament.jpg)").suppressesHorizontalRule());
+  EXPECT_TRUE(CssParser::parseInlineStyle("border: none; background: none").suppressesHorizontalRule());
+  style.reset();
+  EXPECT_FALSE(style.defined.anySet());
+}
+
+TEST_F(ChapterHtmlSlimParserTest, HiddenImageBackedTransitionStaysHidden) {
+  const XML_Char* attrs[] = {"style", "display: none; border: none; background-image: url(ornament.jpg)", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "hr", attrs);
+  ChapterHtmlSlimParser::endElement(&parser, "hr");
+  EXPECT_TRUE(!parser.currentPage || parser.currentPage->elements.empty());
+}
+
+TEST_F(ChapterHtmlSlimParserTest, ParentBackgroundDoesNotRevealBorderlessRule) {
+  const XML_Char* parent[] = {"style", "background-image: url(ornament.jpg)", nullptr};
+  const XML_Char* attrs[] = {"style", "border: none", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "div", parent);
+  ChapterHtmlSlimParser::startElement(&parser, "hr", attrs);
+  ChapterHtmlSlimParser::endElement(&parser, "hr");
+  EXPECT_TRUE(!parser.currentPage || parser.currentPage->elements.empty());
+}
+
 TEST_F(ChapterHtmlSlimParserTest, PlainAndExplicitlyVisibleRulesStillRender) {
   ChapterHtmlSlimParser::startElement(&parser, "hr", nullptr);
   ChapterHtmlSlimParser::endElement(&parser, "hr");
@@ -1359,6 +1640,111 @@ TEST_F(ChapterHtmlSlimParserTest, TextAfterTableKeepsParentFontSize) {
   const auto& line = static_cast<const PageLine&>(*parser.currentPage->elements.back());
   EXPECT_EQ(line.getBlock()->getBlockStyle().fontSize, 18);
   EXPECT_EQ(line.getBlock()->getBlockStyle().lineHeight, 36);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, SmallerBodyDeclarationsUseReaderSizeAfterCascade) {
+  renderer.scalableBaseSize = 20;
+  for (const char* value : {"90%", "0.9em", "0.9rem", "10pt", "14px"}) {
+    const auto css = CssParser::parseInlineStyle(std::string("font-size: ") + value);
+    BlockStyle style;
+    EXPECT_TRUE(parser.applyBlockFontSize(css, "body", style)) << value;
+    EXPECT_EQ(style.fontSize, 20) << value;
+    EXPECT_EQ(style.fontScale, 256) << value;
+  }
+  for (const char* value : {"100%", "1em", "12pt", "16px", "120%", "1.5em"}) {
+    const auto css = CssParser::parseInlineStyle(std::string("font-size: ") + value);
+    BlockStyle style;
+    EXPECT_FALSE(parser.applyBlockFontSize(css, "body", style)) << value;
+    EXPECT_GE(style.fontSize, 20) << value;
+  }
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BodyNormalizationPreservesDirectTextAndDescendantHierarchy) {
+  renderer.scalableBaseSize = 20;
+  parser.paragraphAlignment = static_cast<uint8_t>(CssTextAlign::None);
+  cssParser.rulesBySelector_["body"] =
+      CssParser::parseInlineStyle("font-size: 90%; text-align: right; text-indent: 10px; font-style: italic");
+  ChapterHtmlSlimParser::startElement(&parser, "html", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "body", nullptr);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 20);
+  EXPECT_EQ(parser.effectiveInlineFontSize, 20);
+  EXPECT_TRUE(parser.effectiveItalic);
+  ChapterHtmlSlimParser::characterData(&parser, "Direct ", 7);
+  const XML_Char* small[] = {"style", "font-size: 50%", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", small);
+  EXPECT_EQ(parser.effectiveInlineFontSize, 10);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  EXPECT_EQ(parser.effectiveInlineFontSize, 20);
+  ChapterHtmlSlimParser::startElement(&parser, "div", nullptr);
+  ASSERT_NE(parser.currentPage, nullptr);
+  ASSERT_FALSE(parser.currentPage->elements.empty());
+  const auto& directLine = static_cast<const PageLine&>(*parser.currentPage->elements.front());
+  EXPECT_EQ(directLine.getBlock()->wordFontSize(0), 0);  // 0 = the block font size (20)
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 20);
+  EXPECT_EQ(parser.blockStyleBuf_[0].publisherAlignment, CssTextAlign::Right);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().textIndent, 10);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  ChapterHtmlSlimParser::startElement(&parser, "p", small);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 10);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  const XML_Char* absolute[] = {"style", "font-size: 9pt", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "p", absolute);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 15);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  ChapterHtmlSlimParser::startElement(&parser, "h2", nullptr);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 30);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BodyInlineCascadeCanOverrideSmallerStylesheetDeclaration) {
+  renderer.scalableBaseSize = 20;
+  cssParser.rulesBySelector_["body"] = CssParser::parseInlineStyle("font-size: 90%");
+  const XML_Char* body[] = {"style", "font-size: 120%", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "body", body);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 24);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, SmallerInlineBodyOverridesLargerStylesheetWithoutChangingRootRem) {
+  renderer.scalableBaseSize = 20;
+  cssParser.rulesBySelector_["body"] = CssParser::parseInlineStyle("font-size: 120%");
+  const XML_Char* html[] = {"style", "font-size: 80%", nullptr};
+  const XML_Char* body[] = {"style", "font-size: 0.9em", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "html", html);
+  const auto root = parser.rootFontScale;
+  ChapterHtmlSlimParser::startElement(&parser, "body", body);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 20);
+  EXPECT_EQ(parser.effectiveInlineFontSize, 20);
+  EXPECT_EQ(parser.rootFontScale, root);
+  const XML_Char* rem[] = {"style", "font-size: 1rem", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "p", rem);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 16);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BodyNormalizationDoesNotClampRootOrUnchangedAndLargerDeclarations) {
+  renderer.scalableBaseSize = 20;
+  const XML_Char* html[] = {"style", "font-size: 80%", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "html", html);
+  for (const char* value : {"100%", "120%"}) {
+    const auto css = CssParser::parseInlineStyle(std::string("font-size: ") + value);
+    BlockStyle style;
+    EXPECT_FALSE(parser.applyBlockFontSize(css, "body", style));
+    EXPECT_LT(style.fontSize, 20);
+  }
+  BlockStyle inherited;
+  EXPECT_FALSE(parser.applyBlockFontSize(CssStyle{}, "body", inherited));
+  EXPECT_EQ(inherited.fontSize, 16);
+  BlockStyle descendant;
+  EXPECT_FALSE(parser.applyBlockFontSize(CssParser::parseInlineStyle("font-size: 90%"), "p", descendant));
+  EXPECT_LT(descendant.fontSize, 16);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BodyNormalizationDoesNotAffectEmbeddedStyleOff) {
+  renderer.scalableBaseSize = 20;
+  parser.embeddedStyle = false;
+  const XML_Char* body[] = {"style", "font-size: 90%", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "body", body);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().fontSize, 20);
+  EXPECT_EQ(parser.effectiveInlineFontSize, 0);
 }
 
 TEST_F(ChapterHtmlSlimParserTest, RootRelativeSizesAndAbsoluteSizesRespectReaderZoom) {
@@ -1475,6 +1861,77 @@ TEST_F(ChapterHtmlSlimParserTest, FirstLetterRulesDoNotStyleWholeParagraph) {
   EXPECT_EQ(parser.visibleTextOffset, 11u);
 }
 
+TEST_F(ChapterHtmlSlimParserTest, MixedCaseFirstLetterClassProducesDropCap) {
+  const char* cls = "x01-FM-Intro-CO";
+  ASSERT_TRUE(cssParser.processRuleBlockWithStyle("p.x01-FM-Intro-CO::first-letter",
+                                                  CssParser::parseInlineStyle("font-size: 2.6em; float: left")));
+  const XML_Char* attrs[] = {"class", cls, nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "p", attrs);
+  ChapterHtmlSlimParser::characterData(&parser, "The fact", 8);
+  parser.flushPartWordBuffer();
+  EXPECT_EQ(parser.dropCap.lines, 3);
+  EXPECT_STREQ(parser.dropCap.text, "T");
+  ASSERT_EQ(parser.currentTextBlock->words.size(), 2u);
+  EXPECT_EQ(parser.currentTextBlock->words.front(), "he");
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BlockSpanHeadingNumbersKeepTheirOwnCenteredLine) {
+  renderer.scalableBaseSize = 16;
+  renderer.textAdvancePerChar = 8;
+  parser.paragraphAlignment = static_cast<uint8_t>(CssTextAlign::Left);
+  const XML_Char* number[] = {"style", "display:block; font-size:2.1em; text-align:center", nullptr};
+  const XML_Char* title[] = {"style", "display:block; text-align:center", nullptr};
+  parser.tocAnchors.push_back("chapter");
+  const XML_Char* link[] = {"id", "chapter", "href", "contents.xhtml#part", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "h2", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "span", number);
+  ChapterHtmlSlimParser::startElement(&parser, "a", link);
+  ASSERT_TRUE(parser.pendingAnchorId.empty());
+  ChapterHtmlSlimParser::characterData(&parser, "II", 2);
+  ChapterHtmlSlimParser::endElement(&parser, "a");
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::startElement(&parser, "span", title);
+  ChapterHtmlSlimParser::characterData(&parser, "Title", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::endElement(&parser, "h2");
+  ASSERT_TRUE(parser.currentPage);
+  ASSERT_EQ(parser.currentPage->elements.size(), 2u);
+  for (const auto& el : parser.currentPage->elements) {
+    ASSERT_EQ(el->getTag(), TAG_PageLine);
+    const auto& block = static_cast<PageLine&>(*el).getBlock();
+    EXPECT_EQ(block->getBlockStyle().alignment, CssTextAlign::Center);
+    EXPECT_EQ(block->wordCount(), 1u);
+  }
+  EXPECT_GT(parser.currentPage->elements[1]->yPos, parser.currentPage->elements[0]->yPos);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, InlineRedactionKeepsWordWidthsAndRestoresVisibility) {
+  const XML_Char* black[] = {"style", "background:black", nullptr};
+  const XML_Char* hidden[] = {"style", "visibility:hidden", nullptr};
+  const XML_Char* visible[] = {"style", "visibility:visible", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "span", black);
+  ChapterHtmlSlimParser::startElement(&parser, "span", hidden);
+  ChapterHtmlSlimParser::characterData(&parser, "one two ", 8);
+  ChapterHtmlSlimParser::startElement(&parser, "em", visible);
+  ChapterHtmlSlimParser::characterData(&parser, "three", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "em");
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, " four", 5);
+  parser.flushPartWordBuffer();
+  parser.makePages();
+  ASSERT_TRUE(parser.currentPage);
+  const auto& block = static_cast<PageLine&>(*parser.currentPage->elements.front()).getBlock();
+  ASSERT_EQ(block->wordCount(), 4u);
+  for (uint16_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(block->wordHidden(i), i < 2);
+    EXPECT_EQ(bool(block->wordFlags(i) & TextBlock::WORD_FLAG_BACKGROUND_BLACK), i < 3);
+    EXPECT_EQ(block->wordBackgroundSpace(i), i == 1 || i == 2);
+    EXPECT_EQ(block->wordFontSize(i), 0);
+  }
+}
+
 TEST_F(ChapterHtmlSlimParserTest, OversizedDropCapSpanFallsBackWithoutLosingLetters) {
   ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
   const XML_Char* attrs[] = {"style", "float: left; font-size: 3em", nullptr};
@@ -1485,6 +1942,86 @@ TEST_F(ChapterHtmlSlimParserTest, OversizedDropCapSpanFallsBackWithoutLosingLett
   EXPECT_EQ(parser.dropCap.length, 0);
   ASSERT_EQ(parser.currentTextBlock->words.size(), 1u);
   EXPECT_EQ(parser.currentTextBlock->words[0], "Hello");
+}
+
+TEST_F(ChapterHtmlSlimParserTest, OversizedOpeningSpanCapturesNestedInitialWithoutFloat) {
+  ASSERT_TRUE(cssParser.processRuleBlockWithStyle(".calibre28", CssParser::parseInlineStyle("font-size: 1.5em")));
+  ASSERT_TRUE(cssParser.processRuleBlockWithStyle(".bold1", CssParser::parseInlineStyle("font-weight: bold")));
+  const XML_Char* large[] = {"class", "calibre28", nullptr};
+  const XML_Char* bold[] = {"class", "bold1", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "span", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "span", large);
+  ChapterHtmlSlimParser::startElement(&parser, "span", bold);
+  ChapterHtmlSlimParser::startElement(&parser, "span", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "span", bold);
+  ChapterHtmlSlimParser::characterData(&parser, "I", 1);
+  for (int i = 0; i < 5; ++i) ChapterHtmlSlimParser::endElement(&parser, "span");
+  const std::string rest = "t took me the rest";
+  ChapterHtmlSlimParser::characterData(&parser, rest.data(), rest.size());
+  parser.flushPartWordBuffer();
+  EXPECT_STREQ(parser.dropCap.text, "I");
+  EXPECT_TRUE(parser.dropCap.bold);
+  EXPECT_EQ(parser.dropCap.spanDepth, -1);
+  EXPECT_EQ(parser.dropCap.lines, 2);
+  ASSERT_FALSE(parser.currentTextBlock->words.empty());
+  EXPECT_EQ(parser.currentTextBlock->words[0], "t");
+  parser.makePages();
+  ASSERT_TRUE(parser.currentPage);
+  const auto& elements = parser.currentPage->elements;
+  const auto cap = std::find_if(elements.begin(), elements.end(),
+                                [](const auto& item) { return item->getTag() == TAG_PageDropCap; });
+  ASSERT_NE(cap, elements.end());
+  EXPECT_STREQ(static_cast<PageDropCap*>(cap->get())->getText(), "I");
+  EXPECT_EQ(parser.visibleTextOffset, 1u + rest.size());
+}
+
+TEST_F(ChapterHtmlSlimParserTest, NestedSizedSpanDoesNotReplaceDropCapScope) {
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  const XML_Char* large[] = {"style", "font-size: 3em", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", large);
+  const int outerDepth = parser.dropCap.spanDepth;
+  ChapterHtmlSlimParser::startElement(&parser, "span", large);
+  EXPECT_EQ(parser.dropCap.spanDepth, outerDepth);
+  ChapterHtmlSlimParser::characterData(&parser, "H", 1);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  EXPECT_EQ(parser.dropCap.spanDepth, outerDepth);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, "ello world", 10);
+  parser.flushPartWordBuffer();
+  EXPECT_STREQ(parser.dropCap.text, "H");
+  EXPECT_EQ(parser.dropCap.spanDepth, -1);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, OversizedSpanDoesNotReplaceFirstLetterRule) {
+  ASSERT_TRUE(cssParser.processRuleBlockWithStyle("p::first-letter",
+                                                  CssParser::parseInlineStyle("initial-letter: 3; font-weight: bold")));
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  const XML_Char* large[] = {"style", "font-size: 1.5em", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", large);
+  ChapterHtmlSlimParser::characterData(&parser, "Hello world", 11);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  parser.flushPartWordBuffer();
+  EXPECT_STREQ(parser.dropCap.text, "H");
+  EXPECT_EQ(parser.dropCap.lines, 3);
+  EXPECT_TRUE(parser.dropCap.bold);
+  ASSERT_EQ(parser.currentTextBlock->words.size(), 2u);
+  EXPECT_EQ(parser.currentTextBlock->words[0], "ello");
+  EXPECT_EQ(parser.currentTextBlock->words[1], "world");
+}
+
+TEST_F(ChapterHtmlSlimParserTest, OversizedUnfloatedPhraseFallsBackWithoutLosingText) {
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  const XML_Char* large[] = {"style", "font-size: 1.5em", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", large);
+  ChapterHtmlSlimParser::characterData(&parser, "Hello", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, " world", 6);
+  parser.flushPartWordBuffer();
+  EXPECT_EQ(parser.dropCap.length, 0);
+  ASSERT_EQ(parser.currentTextBlock->words.size(), 2u);
+  EXPECT_EQ(parser.currentTextBlock->words[0], "Hello");
+  EXPECT_EQ(parser.currentTextBlock->words[1], "world");
 }
 
 TEST_F(ChapterHtmlSlimParserTest, PreservedWhitespaceKeepsSpacesAndLineBreaks) {
@@ -1501,6 +2038,95 @@ TEST_F(ChapterHtmlSlimParserTest, PreservedWhitespaceKeepsSpacesAndLineBreaks) {
   ASSERT_EQ(parser.currentTextBlock->words.size(), 1u);
   EXPECT_EQ(parser.currentTextBlock->words[0], "C");
   EXPECT_EQ(parser.visibleTextOffset, 6u);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, PrePreservesPoemIndentationAndDoesNotLeakIntoProse) {
+  parser.embeddedStyle = false;
+  parser.cssParser = nullptr;
+  ChapterHtmlSlimParser::startElement(&parser, "pre", nullptr);
+  EXPECT_TRUE(parser.effectivePreserveWhitespace);
+  ChapterHtmlSlimParser::characterData(&parser, "  First\n   ", 11);
+  ChapterHtmlSlimParser::startElement(&parser, "em", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "Second", 6);
+  ChapterHtmlSlimParser::endElement(&parser, "em");
+  ASSERT_EQ(parser.currentTextBlock->words.size(), 4u);
+  EXPECT_EQ(parser.currentTextBlock->words[0], " ");
+  EXPECT_EQ(parser.currentTextBlock->words[2], " ");
+  EXPECT_EQ(parser.currentTextBlock->words[3], "Second");
+  EXPECT_EQ(parser.currentTextBlock->wordStyles.back(), EpdFontFamily::ITALIC);
+  ChapterHtmlSlimParser::endElement(&parser, "pre");
+  EXPECT_FALSE(parser.effectivePreserveWhitespace);
+  // Bare text may follow a pre block with no paragraph tag in between.
+  ChapterHtmlSlimParser::characterData(&parser, "After   poem", 12);
+  parser.flushPartWordBuffer();
+  EXPECT_EQ(parser.currentTextBlock->words.size(), 2u);
+  EXPECT_EQ(parser.currentTextBlock->words.front(), "After");
+}
+
+TEST_F(ChapterHtmlSlimParserTest, PreKeepsHardLineRhythmWithProseSpacingEnabled) {
+  parser.extraParagraphSpacing = true;
+  ChapterHtmlSlimParser::startElement(&parser, "pre", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "A\nB\n\nC", 6);
+  ChapterHtmlSlimParser::endElement(&parser, "pre");
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "D", 1);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "E", 1);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  parser.makePages();
+  ASSERT_TRUE(parser.currentPage);
+  std::vector<int> lines;
+  for (const auto& element : parser.currentPage->elements) {
+    if (element->getTag() == TAG_PageLine) lines.push_back(element->yPos);
+  }
+  ASSERT_EQ(lines.size(), 5u);
+  const int lineHeight = renderer.getLineHeight(0);
+  EXPECT_EQ(lines[1] - lines[0], lineHeight);
+  EXPECT_EQ(lines[2] - lines[1], lineHeight * 2);
+  EXPECT_EQ(lines[3] - lines[2], lineHeight + lineHeight / 2);
+  EXPECT_EQ(lines[4] - lines[3], lineHeight + lineHeight / 2);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, PreClosingGapDoesNotDependOnTrailingNewline) {
+  parser.extraParagraphSpacing = true;
+  for (const std::string_view verse : {"A", "B\n"}) {
+    ChapterHtmlSlimParser::startElement(&parser, "pre", nullptr);
+    ChapterHtmlSlimParser::characterData(&parser, verse.data(), verse.size());
+    ChapterHtmlSlimParser::endElement(&parser, "pre");
+    ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+    ChapterHtmlSlimParser::characterData(&parser, "Prose", 5);
+    ChapterHtmlSlimParser::endElement(&parser, "p");
+  }
+  parser.makePages();
+  ASSERT_TRUE(parser.currentPage);
+  std::vector<int> lines;
+  for (const auto& element : parser.currentPage->elements) {
+    if (element->getTag() == TAG_PageLine) lines.push_back(element->yPos);
+  }
+  ASSERT_EQ(lines.size(), 4u);
+  const int lineHeight = renderer.getLineHeight(0);
+  EXPECT_EQ(lines[1] - lines[0], lineHeight + lineHeight / 2);
+  EXPECT_EQ(lines[3] - lines[2], lines[1] - lines[0]);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, PreKeepsPublisherAlignmentInheritedFromContainer) {
+  parser.paragraphAlignment = static_cast<uint8_t>(CssTextAlign::None);
+  const XML_Char* parentAttrs[] = {"style", "text-align: center", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "div", parentAttrs);
+  ChapterHtmlSlimParser::startElement(&parser, "pre", nullptr);
+  EXPECT_EQ(parser.currentTextBlock->getBlockStyle().alignment, CssTextAlign::Center);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, AuthorWhiteSpaceNormalOverridesPreDefault) {
+  ASSERT_TRUE(cssParser.processRuleBlockWithStyle("pre", CssParser::parseInlineStyle("white-space: normal")));
+  ChapterHtmlSlimParser::startElement(&parser, "pre", nullptr);
+  EXPECT_FALSE(parser.effectivePreserveWhitespace);
+  ChapterHtmlSlimParser::characterData(&parser, "A  B\nC", 6);
+  parser.flushPartWordBuffer();
+  ASSERT_EQ(parser.currentTextBlock->words.size(), 3u);
+  EXPECT_EQ(parser.currentTextBlock->words.back(), "C");
+  ChapterHtmlSlimParser::endElement(&parser, "pre");
 }
 
 TEST_F(ChapterHtmlSlimParserTest, WhitespaceOverrideRestoresParentStyle) {
@@ -1704,6 +2330,106 @@ TEST_F(ChapterHtmlSlimParserTest, CssHiddenIdsDoNotBecomeAnchorsOrPageMarkers) {
   EXPECT_TRUE(parser.anchorData.empty());
   EXPECT_EQ(parser.completedPageCount, 0);
   ChapterHtmlSlimParser::endElement(&parser, "p");
+}
+
+TEST_F(ChapterHtmlSlimParserTest, InlinePageBreakKeepsHyphenatedWordTogetherWithoutRemovingRealSpace) {
+  renderer.textAdvancePerChar = 4;
+  renderer.spaceAdvance = 4;
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "twenty-", 7);
+  const XML_Char* marker[] = {"id", "page_3", "epub:type", "pagebreak", "role", "doc-pagebreak", "title", "3", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", marker);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, "eight", 5);
+  const XML_Char* nextMarker[] = {"id", "page_4", "role", "doc-pagebreak", "title", "4", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", nextMarker);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, " years", 6);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  parser.makePages();
+
+  ASSERT_TRUE(parser.currentPage);
+  ASSERT_EQ(parser.currentPage->elements.size(), 1u);
+  ASSERT_EQ(parser.currentPage->elements[0]->getTag(), TAG_PageLine);
+  const auto& line = *static_cast<PageLine&>(*parser.currentPage->elements[0]).getBlock();
+  ASSERT_EQ(line.wordCount(), 3u);
+  EXPECT_EQ(line.wordXpos(1) - line.wordXpos(0), 28);
+  EXPECT_EQ(line.wordXpos(2) - line.wordXpos(1), 24);
+  ASSERT_EQ(parser.currentPage->publisherPageMarkers.size(), 2u);
+  EXPECT_STREQ(parser.currentPage->publisherPageMarkers[0].label, "3");
+  EXPECT_STREQ(parser.currentPage->publisherPageMarkers[1].label, "4");
+  EXPECT_EQ(parser.getAnchors(), (std::deque<std::pair<std::string, uint16_t>>{{"page_3", 0}, {"page_4", 0}}));
+}
+
+TEST_F(ChapterHtmlSlimParserTest, InlinePageBreakAtWrappedHyphenFollowsTheSuffix) {
+  renderer.textAdvancePerChar = 4;
+  renderer.spaceAdvance = 4;
+  parser.viewportWidth = 28;
+  parser.viewportHeight = renderer.getLineHeight(0);
+  parser.completePageFn = [](std::unique_ptr<Page> page, uint16_t, uint16_t, uint32_t, uint32_t) {
+    EXPECT_TRUE(page->publisherPageMarkers.empty());
+  };
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "twenty-", 7);
+  const XML_Char* marker[] = {"id", "page_3", "role", "doc-pagebreak", "title", "3", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", marker);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, "eight", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  parser.makePages();
+
+  ASSERT_TRUE(parser.currentPage);
+  ASSERT_EQ(parser.currentPage->elements.size(), 1u);
+  ASSERT_EQ(parser.currentPage->elements[0]->getTag(), TAG_PageLine);
+  const auto& line = *static_cast<PageLine&>(*parser.currentPage->elements[0]).getBlock();
+  ASSERT_EQ(line.wordCount(), 1u);
+  ASSERT_EQ(parser.currentPage->publisherPageMarkers.size(), 1u);
+  EXPECT_STREQ(parser.currentPage->publisherPageMarkers[0].label, "3");
+  EXPECT_EQ(parser.getAnchors(), (std::deque<std::pair<std::string, uint16_t>>{{"page_3", 1}}));
+}
+
+TEST_F(ChapterHtmlSlimParserTest, InlinePageBreakAnchorsResolveWithPublisherLabelsHidden) {
+  parser.renderMode = EpubRenderMode::Light;
+  renderer.textAdvancePerChar = 4;
+  parser.viewportWidth = 26;
+  parser.viewportHeight = renderer.getLineHeight(0);
+  parser.completePageFn = [](std::unique_ptr<Page>, uint16_t, uint16_t, uint32_t, uint32_t) {};
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "Before ", 7);
+  const XML_Char* boundary[] = {"id", "page42", "epub:type", "pagebreak", "title", "42", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", boundary);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, "Af", 2);
+  const XML_Char* withinWord[] = {"id", "page43", "role", "doc-pagebreak", "title", "43", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", withinWord);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, "ter", 3);
+  parser.flushPartWordBuffer();
+  EXPECT_EQ(parser.currentTextBlock->words, (std::deque<std::string>{"Before", "After"}));
+  parser.makePages();
+
+  EXPECT_EQ(parser.getAnchors(), (std::deque<std::pair<std::string, uint16_t>>{{"page42", 1}, {"page43", 1}}));
+  ASSERT_TRUE(parser.currentPage);
+  EXPECT_TRUE(parser.currentPage->publisherPageMarkers.empty());
+}
+
+TEST_F(ChapterHtmlSlimParserTest, StandalonePageBreakAnchorFollowsTheNextParagraph) {
+  parser.renderMode = EpubRenderMode::Light;
+  parser.viewportHeight = renderer.getLineHeight(0);
+  parser.completePageFn = [](std::unique_ptr<Page>, uint16_t, uint16_t, uint32_t, uint32_t) {};
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "Before", 6);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+
+  const XML_Char* marker[] = {"id", "page42", "epub:type", "pagebreak", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", marker);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::characterData(&parser, "After", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  parser.makePages();
+
+  EXPECT_EQ(parser.getAnchors(), (std::deque<std::pair<std::string, uint16_t>>{{"page42", 1}}));
 }
 
 TEST_F(ChapterHtmlSlimParserTest, BorderedParagraphKeepsClosingPaddingAndMargin) {
@@ -2021,4 +2747,70 @@ TEST_F(ChapterHtmlSlimParserTest, PageBreakBeforeDoesNotRepeatPreviousBottomSpac
   EXPECT_EQ(pages, 1);
   ASSERT_EQ(parser.currentPage->elements.size(), 1u);
   EXPECT_EQ(parser.currentPage->elements[0]->yPos, 0);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, SourceOffsetsIncludeHiddenBodyTextAndRestartAtBody) {
+  parser.visibleTextOffset = 123;
+  const XML_Char* empty[] = {nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "body", empty);
+  const XML_Char* hidden[] = {"style", "display: none", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", hidden);
+  ChapterHtmlSlimParser::characterData(&parser, "ghost", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, "word ", 5);
+  ASSERT_NE(parser.currentTextBlock, nullptr);
+  ASSERT_FALSE(parser.currentTextBlock->isEmpty());
+  EXPECT_EQ(parser.currentTextBlock->wordSourceOffsets[0], 5U);
+  EXPECT_EQ(parser.sourceTextOffset, 10U);
+  EXPECT_EQ(parser.currentTextBlock->visibleOffsetAt(0), 123U);
+  EXPECT_EQ(parser.visibleTextOffset, 128U);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, PreviewScanRetainsDocumentSourceCoordinatesAndEntities) {
+  parser.previewAnchor = "note";
+  parser.previewMaxPages = 1;
+  const XML_Char* empty[] = {nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "html", empty);
+  ChapterHtmlSlimParser::startElement(&parser, "head", empty);
+  ChapterHtmlSlimParser::characterData(&parser, "ignored", 7);
+  ChapterHtmlSlimParser::endElement(&parser, "head");
+  ChapterHtmlSlimParser::startElement(&parser, "body", empty);
+  ChapterHtmlSlimParser::characterData(&parser, "prefix ", 7);
+  ChapterHtmlSlimParser::defaultHandlerExpand(&parser, "&amp;", 5);
+  const XML_Char* note[] = {"id", "note", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "p", note);
+  ASSERT_TRUE(parser.previewAnchorFound);
+  ChapterHtmlSlimParser::characterData(&parser, "note ", 5);
+  ASSERT_NE(parser.currentTextBlock, nullptr);
+  ASSERT_FALSE(parser.currentTextBlock->isEmpty());
+  EXPECT_EQ(parser.currentTextBlock->wordSourceOffsets[0], 8U);
+  EXPECT_EQ(parser.sourceTextOffset, 13U);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, HiddenInlineTextDoesNotChangeWordOrdinalsOrSourceEndpoints) {
+  const XML_Char* empty[] = {nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "body", empty);
+  ChapterHtmlSlimParser::characterData(&parser, "be", 2);
+  const XML_Char* hidden[] = {"style", "display: none", nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "span", hidden);
+  ChapterHtmlSlimParser::characterData(&parser, "xxxxx", 5);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  ChapterHtmlSlimParser::characterData(&parser, "fore ", 5);
+  ASSERT_NE(parser.currentTextBlock, nullptr);
+  ASSERT_EQ(parser.currentTextBlock->words.size(), 1U);
+  EXPECT_EQ(parser.currentTextBlock->words[0], "before");
+  EXPECT_EQ(parser.currentTextBlock->wordSourceOffsets[0], 0U);
+  EXPECT_EQ(parser.currentTextBlock->sourceLengthAt(0, 6), 11U);
+  EXPECT_EQ(parser.visibleTextOffset, 7U);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, RemovedByteOrderMarkRetainsItsSourceCharacter) {
+  const XML_Char* empty[] = {nullptr};
+  ChapterHtmlSlimParser::startElement(&parser, "body", empty);
+  ChapterHtmlSlimParser::characterData(&parser, "be", 2);
+  ChapterHtmlSlimParser::characterData(&parser, "\xef\xbb\xbf", 3);
+  ChapterHtmlSlimParser::characterData(&parser, "fore ", 5);
+  ASSERT_EQ(parser.currentTextBlock->words.size(), 1U);
+  EXPECT_EQ(parser.currentTextBlock->words[0], "before");
+  EXPECT_EQ(parser.currentTextBlock->sourceLengthAt(0, 6), 7U);
 }

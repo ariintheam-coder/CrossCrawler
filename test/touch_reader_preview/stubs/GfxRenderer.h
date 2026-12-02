@@ -11,6 +11,9 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 
 class GfxRenderer {
  public:
+  enum RenderMode { BW };
+  RenderMode getRenderMode() const { return BW; }
+  void fillRect(int, int, int, int, bool) const {}
   struct DrawCall {
     std::string text;
     int x = 0;

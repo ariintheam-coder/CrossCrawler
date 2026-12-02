@@ -666,7 +666,7 @@ seconds, or any corrupt or unreadable snapshot, stay.
 
 ## `/.crossdink/clippings/<bookType>_<crc32(path)>.bin`
 
-### Versions 1-6
+### Versions 1-7
 
 Clipping files store the per-book EPUB clipping list used by the reader. A
 saved clipping is also what CrossDink renders as an in-reader highlight; there is
@@ -684,7 +684,7 @@ example:
 
 Binary layout:
 
-- `[0]` version (`1`, `2`, `3`, `4`, `5`, or current version `6`)
+- `[0]` version (`1`, `2`, `3`, `4`, `5`, `6`, or current version `7`)
 - `[1-2]` clipping count (`uint16_t` LE, maximum `256`)
 - book title (`String`)
 - book author (`String`)
@@ -702,17 +702,20 @@ Binary layout:
   - `wordCount` (`uint16_t` LE)
   - `paragraphIndex` (`uint16_t` LE, `UINT16_MAX` when unavailable)
   - `timestamp` (`uint32_t` LE, UTC Unix seconds when saved, 0 without a clock; older records hold seconds since boot, read as unknown)
-  - versions 3-6: reader layout signature (`uint32_t` LE; font, spacing,
+  - versions 3-7: reader layout signature (`uint32_t` LE; font, spacing,
     viewport, and other section-layout inputs)
-  - versions 4–6: table selection (`uint16_t` LE; `UINT16_MAX` for non-table text)
+  - versions 4–7: table selection (`uint16_t` LE; `UINT16_MAX` for non-table text)
   - version 5: server clipping ID (`String`, maximum 64 bytes; empty for a
     local selection that has never been prepared for upload), then a local
     upload marker (`uint8_t`, `0` or `1`; imported records retain `0`)
-  - version 6 uses the same ID and flag fields. Bit 0 marks a local upload and bit 1 indicates a 16-byte scope prefix on the stored ID.
+  - version 7: `sourceStart`, `sourceEnd` (`uint32_t` LE each), a half-open
+    source codepoint range; both `UINT32_MAX` when not yet known, and
+    `UINT32_MAX, 0` when an old subword range cannot be mapped
+  - versions 6–7 use the same ID and flag fields. Bit 0 marks a local upload and bit 1 indicates a 16-byte scope prefix on the stored ID.
   - `chapterTitle` (`char[48]`, null-terminated/truncated)
   - version 1: selected text (`String`; legacy files were written with a
     `512`-byte in-app limit)
-  - versions 2–6: selected-text length (`uint16_t` LE) followed by that many
+  - versions 2–7: selected-text length (`uint16_t` LE) followed by that many
     UTF-8 bytes (the current in-app limit is `4096` bytes, defined by
     `CLIPPING_TEXT_MAX`)
 
@@ -747,6 +750,15 @@ multiple old selections share that ID, the first keeps it and the others get
 new IDs. An unscoped v5 import can be bound by a matching live ID and passage.
 V5 deletion records contain no destination, so upgrading skips these entries.
 A remote highlight deleted offline before the upgrade may reappear on replay.
+
+Version 7 adds stable source ranges: zero-based Unicode codepoint positions in
+the spine item's decoded body text, kept through wrapping, bidi reordering,
+reading aids and both complete and partial page caches. Highlights check
+source-range overlap, so the same phrase elsewhere does not gain a marker.
+Versions 1–6 remain readable and rewrite as version 7. An old clipping gains
+endpoints when its saved coordinates and layout signature still verify against
+the saved quote; endpoints are saved at the existing save/unload boundary. Sync
+carries them in the optional `start_offset` and `end_offset` fields.
 
 Two-way sync exchanges these per-book records, including tombstones, through
 `/api/v1/clippings/:document?cursor=…&limit=1&format=reader`. The v2 revision
@@ -965,6 +977,21 @@ Binary layout:
 
 ## `section.bin`
 
+### Version 111
+
+Complete caches use `111`; suspended partial caches use `0xE1`, and `0xE2` joins
+the retired sentinels. Text blocks add a `uint8_t` source-range flag after the
+per-word size flag; when set, each word stores a half-open source codepoint range
+(`uint32_t` start and end, LE) in the block's arena, used to anchor clipping
+highlights. The per-word size byte keeps the point size in bits 0-5, with bit 7
+marking a hidden (redacted) word and bit 6 a painted source space before it.
+Layout also changes for grouped and centered headings, drop caps in nested spans
+or mixed-case CSS classes, background-image dividers, smaller body font
+declarations, default blockquote indents, preformatted verse, publisher
+page-marker anchors and joins, Focus Reading prefix lengths, measured and wide
+table grids, and runtime outline advances, so both cache types rebuild; reading
+progress is preserved.
+
 ### Version 110
 
 Complete caches use `110`; suspended partial caches use `0xE2`, and `0xE3` joins
@@ -1069,6 +1096,9 @@ Text blocks add a boolean byte after their packed arena, followed by one `u32`
 CSS family hash per word when present, before the ruby count. A zero family
 keeps the reader font. Drop caps add a `u32` family hash before their text
 length.
+
+CSS cache version `29` adds a background-image flag (defined bit 30, 97 style
+bytes) so image-backed dividers keep a visible rule; older CSS caches rebuild.
 
 CSS cache version `27` adds a four-byte family hash to each style (96 bytes
 total); defined bit 29 marks an explicit family. After the descendant rules,
