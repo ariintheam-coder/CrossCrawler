@@ -2517,6 +2517,7 @@ void EpubReaderActivity::onEnter() {
   const bool resumePageBuildAfterRestart = consumeSilentRestartReaderPageBuild(
       epub->getPath(), restartPageBuildSpine, restartPageBuildTarget, resumeAutoPageTurnAfterRestart);
 
+  bool progressLoaded = false;
   if (APP_STATE.pendingBookmarkSpine != UINT16_MAX && APP_STATE.pendingBookmarkProgress >= 0.0f) {
     // Resume from a bookmark selected on the Home screen
     currentSpineIndex = APP_STATE.pendingBookmarkSpine;
@@ -2535,6 +2536,7 @@ void EpubReaderActivity::onEnter() {
   } else {
     EpubReaderUtils::Progress progress;
     if (EpubReaderUtils::loadProgress(*epub, progress)) {
+      progressLoaded = true;
       currentSpineIndex = progress.spineIndex;
       nextPageNumber = progress.pageNumber;
       cachedSpineIndex = currentSpineIndex;
@@ -2550,9 +2552,8 @@ void EpubReaderActivity::onEnter() {
       }
     }
   }
-  // We may want a better condition to detect if we are opening for the first time.
-  // This will trigger if the book is re-opened at Chapter 0.
-  if (currentSpineIndex == 0 && !pendingPercentJump) {
+  // Only a first open follows the guide; a saved position in spine 0 is intentional.
+  if (!progressLoaded && currentSpineIndex == 0 && !pendingPercentJump) {
     int textSpineIndex = epub->getSpineIndexForTextReference();
     if (textSpineIndex != 0) {
       currentSpineIndex = textSpineIndex;
@@ -8343,6 +8344,10 @@ void EpubReaderActivity::saveProgressBeforeRestart() {
   // Runs on the input loop; the render task may be building or swapping `section`,
   // which saveProgress() reads and whose build file it may release.
   RenderLock lock(*this);
+  // The stats checkpoint opens SD files before progress.bin; release both builders'
+  // handles first (they resume from their saved offsets on the next build tick).
+  if (section) section->releaseBuildFile();
+  if (nextSection) nextSection->releaseBuildFile();
   checkpointReadingStatsBeforeRestart();
   if (!saveReadingProgress()) {
     LOG_ERR("ERS", "Failed to save progress before restart");

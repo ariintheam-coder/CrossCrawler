@@ -3,6 +3,7 @@
 #include <string>
 
 #include "activities/Activity.h"
+#include "network/FirmwareFlasher.h"
 #include "util/TransferLightPulse.h"
 
 /**
@@ -57,11 +58,13 @@ class SdFirmwareUpdateActivity : public Activity {
   unsigned int lastRenderedPercent = 101;
   std::string errorMessage;
   std::string errorHint;  // second failure line (e.g. the running firmware was kept)
+  firmware_flash::Result errorResult = firmware_flash::Result::OK;  // shown as its stable name
 
   void launchPicker();
   void onPickerResult(const ActivityResult& result);
   void selectFirmware(std::string path);
   bool validateFirmware();
+  void setError(firmware_flash::Result result);
   void promptConfirmation();
   void onConfirmationResult(const ActivityResult& result);
   void performUpdate();

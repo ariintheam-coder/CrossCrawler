@@ -11,11 +11,13 @@
 #ifndef SIMULATOR
 #include <lwip/sockets.h>
 #endif
+#include <strings.h>
 
 #include <algorithm>
 #include <cstring>
 #include <memory>
 #include <new>
+#include <string_view>
 
 #include "CrossPointSettings.h"
 #include "CrossPointWebServer.h"
@@ -186,10 +188,23 @@ void lingerClose(WebServer& s) {
 constexpr const char* HIDDEN_ITEMS[] = {"System Volume Information", "XTCache"};
 constexpr size_t HIDDEN_ITEM_COUNT = sizeof(HIDDEN_ITEMS) / sizeof(HIDDEN_ITEMS[0]);
 
-bool isProtectedPathSegment(const char* name) {
-  return (!SETTINGS.showHiddenFiles && name[0] == '.') ||
+// SdFat ignores leading spaces and trailing dots/spaces, and compares ASCII
+// case-insensitively. Use views so checks do not allocate per directory entry.
+std::string_view fatName(std::string_view name) {
+  while (!name.empty() && name.front() == ' ') name.remove_prefix(1);
+  while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.remove_suffix(1);
+  return name;
+}
+
+bool sameFatName(const std::string_view name, const std::string_view expected) {
+  return name.size() == expected.size() && strncasecmp(name.data(), expected.data(), name.size()) == 0;
+}
+
+bool isProtectedPathSegment(std::string_view name) {
+  name = fatName(name);
+  return name.empty() || (!SETTINGS.showHiddenFiles && name.front() == '.') ||
          std::any_of(HIDDEN_ITEMS, HIDDEN_ITEMS + HIDDEN_ITEM_COUNT,
-                     [name](const char* item) { return strcmp(name, item) == 0; });
+                     [name](const char* item) { return sameFatName(name, item); });
 }
 
 // RFC 1123 date format helper: "Sun, 06 Nov 1994 08:49:37 GMT"
@@ -296,6 +311,9 @@ bool WebDAVHandler::canRaw(WebServer& server, const String& uri) {
 void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
   (void)uri;
   if (raw.status == RAW_START) {
+    // A previous request's temp must not stay open across an early return below.
+    if (_putFile) _putFile.close();
+    _putOk = false;
     _putPath = getRequestPath(server);
     _putStreamed = false;
     _putBusy = false;
@@ -324,7 +342,6 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
       return;
     }
 #endif
-    if (_putFile) _putFile.close();
     _putExisted = Storage.exists(_putPath.c_str());
 
     if (_putExisted) {
@@ -371,7 +388,8 @@ void WebDAVHandler::raw(WebServer& server, const String& uri, HTTPRaw& raw) {
   } else if (raw.status == RAW_ABORTED) {
     if (_putFile) _putFile.close();
     String tempPath = _putPath + ".davtmp";
-    Storage.remove(tempPath.c_str());
+    // A rejected PUT made no temp, and its <path>.davtmp may be a protected store's sibling.
+    if (!isProtectedPath(_putPath)) Storage.remove(tempPath.c_str());
     _putOk = false;
   }
 }
@@ -934,7 +952,11 @@ void WebDAVHandler::handleCopy(WebServer& s) {
   bool copyOk = true;
   while (srcFile.available()) {
     int bytesRead = srcFile.read(buf.get(), COPY_BUFFER_SIZE);
-    if (bytesRead <= 0) break;
+    if (bytesRead <= 0) {
+      copyOk = bytesRead == 0;
+      if (!copyOk) LOG_ERR("DAV", "Source read failed during COPY");
+      break;
+    }
     size_t written = dstFile.write(buf.get(), bytesRead);
     if (written != (size_t)bytesRead) {
       copyOk = false;
@@ -1077,9 +1099,8 @@ bool WebDAVHandler::isProtectedPath(const String& path) const {
     int end = path.indexOf('/', start);
     if (end == -1) end = path.length();
 
-    String segment = path.substring(start, end);
-
-    if (isProtectedPathSegment(segment.c_str())) return true;
+    const std::string_view segment(path.c_str() + start, end - start);
+    if (isProtectedPathSegment(segment)) return true;
 
     start = end + 1;
   }

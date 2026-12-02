@@ -27,9 +27,15 @@ constexpr unsigned int PROGRESS_STEP_PERCENT = 10;
 const char* failureMessage(const firmware_flash::Result result) {
   using firmware_flash::Result;
   switch (result) {
+    case Result::OPEN_FAIL:
+    case Result::READ_FAIL:
+      return tr(STR_FIRMWARE_FILE_OPEN_FAILED);
+    case Result::OOM:
+      return tr(STR_MEMORY_ERROR);
     case Result::BAD_CHIP:
     case Result::WRONG_BOARD:
       return tr(STR_FIRMWARE_WRONG_DEVICE);
+    case Result::NO_PARTITION:
     case Result::BAD_MAGIC:
     case Result::BAD_SEGMENTS:
     case Result::BAD_CHECKSUM:
@@ -120,7 +126,7 @@ void SdFirmwareUpdateActivity::selectFirmware(std::string path) {
 bool SdFirmwareUpdateActivity::validateFirmware() {
   HalFile file;
   if (!Storage.openFileForRead("FW", firmwarePath.c_str(), file) || !file) {
-    errorMessage = tr(STR_FIRMWARE_FILE_OPEN_FAILED);
+    setError(firmware_flash::Result::OPEN_FAIL);
     return false;
   }
   firmwareSize = file.fileSize();
@@ -133,14 +139,14 @@ bool SdFirmwareUpdateActivity::validateFirmware() {
   const esp_partition_t* dest = esp_ota_get_next_update_partition(nullptr);
   if (!dest) {
     LOG_ERR("FW", "no next-update partition available");
-    errorMessage = tr(STR_INVALID_FIRMWARE);
+    setError(firmware_flash::Result::NO_PARTITION);
     return false;
   }
   const size_t partitionLimit = dest->size;
   if (firmwareSize > partitionLimit) {
     LOG_ERR("FW", "firmware (%u bytes) exceeds partition (%u bytes)", static_cast<unsigned>(firmwareSize),
             static_cast<unsigned>(partitionLimit));
-    errorMessage = tr(STR_FIRMWARE_TOO_LARGE);
+    setError(firmware_flash::Result::TOO_LARGE);
     return false;
   }
 
@@ -151,18 +157,15 @@ bool SdFirmwareUpdateActivity::validateFirmware() {
   const auto vr = firmware_flash::checkImageHeaderFile(firmwarePath.c_str(), partitionLimit);
   if (vr != firmware_flash::Result::OK) {
     LOG_ERR("FW", "image validation failed: %s", firmware_flash::resultName(vr));
-    if (vr == firmware_flash::Result::TOO_LARGE) {
-      errorMessage = tr(STR_FIRMWARE_TOO_LARGE);
-    } else if (vr == firmware_flash::Result::TOO_SMALL) {
-      errorMessage = tr(STR_FIRMWARE_TOO_SMALL);
-    } else if (vr == firmware_flash::Result::BAD_CHIP || vr == firmware_flash::Result::WRONG_BOARD) {
-      errorMessage = tr(STR_FIRMWARE_WRONG_DEVICE);
-    } else {
-      errorMessage = tr(STR_INVALID_FIRMWARE);
-    }
+    setError(vr);
     return false;
   }
   return true;
+}
+
+void SdFirmwareUpdateActivity::setError(const firmware_flash::Result result) {
+  errorResult = result;
+  errorMessage = failureMessage(result);
 }
 
 void SdFirmwareUpdateActivity::promptConfirmation() {
@@ -233,7 +236,7 @@ void SdFirmwareUpdateActivity::performUpdate() {
 #if CROSSDINK_APP_CAP_TOUCH
     if (gpio.hasTouch() && !gpio.setTouchSleep(false)) LOG_ERR("FW", "Touch controller did not wake");
 #endif
-    errorMessage = failureMessage(result);
+    setError(result);
     errorHint = tr(STR_FIRMWARE_KEPT_HINT);
     RenderLock lock(*this);
     state = State::FAILED;
@@ -332,6 +335,13 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
     int y = top + lineHeight + metrics.verticalSpacing;
     if (!errorMessage.empty()) {
       y += UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, y, errorMessage.c_str(), 3);
+    }
+    if (errorResult != firmware_flash::Result::OK) {
+      // Stable diagnostic identifiers are deliberately not translated, so a
+      // photo carries the same exact failure reason as the serial log.
+      y += metrics.verticalSpacing + UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID,
+                                                                      y + metrics.verticalSpacing,
+                                                                      firmware_flash::resultName(errorResult), 2);
     }
     if (!errorHint.empty()) {
       UITheme::drawCenteredWrappedText(renderer, textArea, UI_10_FONT_ID, y + metrics.verticalSpacing,
